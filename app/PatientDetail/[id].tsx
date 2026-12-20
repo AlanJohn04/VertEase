@@ -181,31 +181,50 @@ const PatientDetail = () => {
         <Text style={styles.patientId}>ID: {patient.id}</Text>
       </View>
 
-      {/* ML Model Diagnosis Card */}
-      <View style={styles.mlCard}>
+      {/* ML Model Decision Support Card */}
+      <View style={[styles.mlCard, mlResult?.isCentralRedFlagTriggered && { backgroundColor: '#7F1D1D' }]}>
         <View style={styles.mlHeaderRow}>
-          <Text style={styles.mlBadgeOverline}>ONNX ML MODEL DIAGNOSIS</Text>
+          <Text style={styles.mlBadgeOverline}>CLINICAL DECISION SUPPORT • ONNX ML</Text>
           {mlResult && (
-            <View style={styles.confidencePill}>
-              <Text style={styles.confidenceText}>{mlResult.confidencePercent}% Confidence</Text>
+            <View style={[styles.confidencePill, mlResult.isCentralRedFlagTriggered && { backgroundColor: '#DC2626' }]}>
+              <Text style={styles.confidenceText}>{mlResult.confidencePercent}% Model Confidence</Text>
             </View>
           )}
         </View>
 
         <Text style={styles.mlDiagnosisTitle}>
-          {mlResult?.finalDiagnosis || "ML Analysis Pending"}
+          {mlResult?.finalDiagnosis || patient.classification?.summaryTitle || "ML Analysis Pending"}
         </Text>
 
         <Text style={styles.mlDescriptionText}>
-          {mlResult?.task2?.description || mlResult?.task1?.description || "Based on patient's inputted clinical features."}
+          {mlResult?.isCentralRedFlagTriggered
+            ? mlResult.task1.description
+            : (mlResult?.task2?.description || mlResult?.task1?.description || "Based on patient's inputted clinical features.")}
         </Text>
 
         {mlResult && (
           <View style={styles.mlFeatureRow}>
             <Text style={styles.mlTag}>Category: {mlResult.primaryCategory}</Text>
-            {mlResult.task2 && <Text style={styles.mlTag}>Subtype: {mlResult.task2.label}</Text>}
+            {mlResult.task2 && <Text style={styles.mlTag}>Top Pattern: {mlResult.task2.label}</Text>}
           </View>
         )}
+
+        {mlResult?.topDiagnoses && mlResult.topDiagnoses.length > 1 && (
+          <View style={{ marginTop: 12, paddingTop: 10, borderTopWidth: 1, borderTopColor: 'rgba(255,255,255,0.18)' }}>
+            <Text style={{ color: '#80CBC4', fontSize: 11, fontWeight: '700', marginBottom: 4 }}>
+              TOP DIFFERENTIAL PATTERNS:
+            </Text>
+            {mlResult.topDiagnoses.slice(0, 3).map((d, i) => (
+              <Text key={i} style={{ color: '#E0F2F1', fontSize: 12, marginBottom: 2 }}>
+                • {d.name.replace(/\s{2,}/g, ' ')} ({d.probability}%)
+              </Text>
+            ))}
+          </View>
+        )}
+
+        <Text style={{ marginTop: 10, fontSize: 11, color: '#B2DFDB', fontStyle: 'italic' }}>
+          {mlResult?.disclaimer || 'Decision Support Only — This tool is intended for clinician assistance and does not replace comprehensive medical judgment or neuro-otologic consultation.'}
+        </Text>
       </View>
 
       {/* Patient Logged Episodes Section (Synced) */}

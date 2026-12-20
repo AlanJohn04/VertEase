@@ -5,6 +5,9 @@ import { users, patients, conversations } from '../db/schema';
 import { eq } from 'drizzle-orm';
 import * as ort from 'onnxruntime-node';
 import path from 'path';
+import { canRequestOtp, generateAndStoreOtp, sendOtpEmail, verifyStoredOtp } from './email';
+import { canRequestSmsOtp, generateAndStoreSmsOtp, sendSmsOtp, verifyStoredSmsOtp, normalizePhoneNumber } from './sms';
+import { encodeFeaturesForModel } from '../utils/mlSchemaMapper';
 
 const app = express();
 const PORT = parseInt(process.env.PORT || '3000', 10);
@@ -28,24 +31,181 @@ app.get('/', (req, res) => {
 
 app.get('/favicon.ico', (req, res) => res.status(204).end());
 
+// --- AUTH & EMAIL / SMS OTP ---
+
+// Send OTP to phone via SMS
+app.post('/api/auth/send-sms-otp', async (req, res) => {
+    try {
+        const phone = req.body.phoneNumber || req.body.phone;
+        if (!phone || typeof phone !== 'string') {
+            return res.status(400).json({ error: 'Valid phone number is required' });
+        }
+
+        const digits = phone.replace(/\D/g, '');
+        if (digits.length < 10) {
+            return res.status(400).json({ error: 'Phone number must have at least 10 digits' });
+        }
+
+        const normalized = normalizePhoneNumber(phone);
+        const { allowed, waitSeconds } = canRequestSmsOtp(normalized);
+        if (!allowed) {
+            return res.status(429).json({
+                error: `Please wait ${waitSeconds}s before requesting a new SMS OTP`,
+                waitSeconds,
+            });
+        }
+
+        const otp = generateAndStoreSmsOtp(normalized);
+        const result = await sendSmsOtp(normalized, otp);
+
+        res.json(result);
+    } catch (error: any) {
+        console.error('Error sending SMS OTP:', error);
+        res.status(500).json({ error: 'Failed to send SMS OTP', message: error?.message || String(error) });
+    }
+});
+
+// Verify SMS OTP
+app.post('/api/auth/verify-sms-otp', async (req, res) => {
+    try {
+        const phone = req.body.phoneNumber || req.body.phone;
+        const { otp } = req.body;
+        if (!phone || !otp) {
+            return res.status(400).json({ error: 'Phone number and OTP are required' });
+        }
+
+        const normalized = normalizePhoneNumber(phone);
+        const verification = verifyStoredSmsOtp(normalized, otp);
+        if (!verification.valid) {
+            return res.status(400).json({ error: verification.message });
+        }
+
+        res.json({ success: true, message: verification.message, verified: true });
+    } catch (error: any) {
+        console.error('Error verifying SMS OTP:', error);
+        res.status(500).json({ error: 'Failed to verify SMS OTP', message: error?.message || String(error) });
+    }
+});
+
+// Send OTP (supports both email and phone)
+app.post('/api/auth/send-otp', async (req, res) => {
+    try {
+        const { email, phone, phoneNumber } = req.body;
+        const targetPhone = phone || phoneNumber;
+
+        if (targetPhone) {
+            const digits = String(targetPhone).replace(/\D/g, '');
+            if (digits.length < 10) {
+                return res.status(400).json({ error: 'Phone number must have at least 10 digits' });
+            }
+            const normalized = normalizePhoneNumber(targetPhone);
+            const { allowed, waitSeconds } = canRequestSmsOtp(normalized);
+            if (!allowed) {
+                return res.status(429).json({
+                    error: `Please wait ${waitSeconds}s before requesting a new OTP`,
+                    waitSeconds,
+                });
+            }
+            const otp = generateAndStoreSmsOtp(normalized);
+            const result = await sendSmsOtp(normalized, otp);
+            return res.json(result);
+        }
+
+        if (!email || typeof email !== 'string') {
+            return res.status(400).json({ error: 'Valid email address or phone number is required' });
+        }
+
+        const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+        if (!emailRegex.test(email.trim())) {
+            return res.status(400).json({ error: 'Invalid email format' });
+        }
+
+        const { allowed, waitSeconds } = canRequestOtp(email);
+        if (!allowed) {
+            return res.status(429).json({
+                error: `Please wait ${waitSeconds}s before requesting a new OTP`,
+                waitSeconds,
+            });
+        }
+
+        const otp = generateAndStoreOtp(email);
+        const result = await sendOtpEmail(email, otp);
+
+        res.json(result);
+    } catch (error: any) {
+        console.error('Error sending OTP:', error);
+        res.status(500).json({ error: 'Failed to send OTP', message: error?.message || String(error) });
+    }
+});
+
+// Verify OTP (supports both email and phone)
+app.post('/api/auth/verify-otp', async (req, res) => {
+    try {
+        const { email, phone, phoneNumber, otp } = req.body;
+        const targetPhone = phone || phoneNumber;
+
+        if (!otp) {
+            return res.status(400).json({ error: 'OTP code is required' });
+        }
+
+        if (targetPhone) {
+            const normalized = normalizePhoneNumber(targetPhone);
+            const verification = verifyStoredSmsOtp(normalized, otp);
+            if (!verification.valid) {
+                return res.status(400).json({ error: verification.message });
+            }
+            return res.json({ success: true, message: verification.message, verified: true });
+        }
+
+        if (!email) {
+            return res.status(400).json({ error: 'Email or phone number is required' });
+        }
+
+        const verification = verifyStoredOtp(email, otp);
+        if (!verification.valid) {
+            return res.status(400).json({ error: verification.message });
+        }
+
+        res.json({ success: true, message: verification.message, verified: true });
+    } catch (error: any) {
+        console.error('Error verifying OTP:', error);
+        res.status(500).json({ error: 'Failed to verify OTP', message: error?.message || String(error) });
+    }
+});
+
 // --- USERS ---
 
-// Sync/Create User (Call this after Firebase Auth signup)
+// Sync/Create User (Call this after Firebase Auth signup or login)
 app.post('/api/users', async (req, res) => {
     try {
         const { uid, email, displayName, role, photoURL } = req.body;
+        const normalizedEmail = email ? email.trim().toLowerCase() : '';
 
-        const existing = await db.select().from(users).where(eq(users.uid, uid));
+        // Check if user already exists by uid OR email
+        const existingByUid = await db.select().from(users).where(eq(users.uid, uid));
+        const existingByEmail = !existingByUid.length && normalizedEmail
+            ? await db.select().from(users).where(eq(users.email, normalizedEmail))
+            : [];
+
+        const existing = existingByUid.length > 0 ? existingByUid : existingByEmail;
 
         if (existing.length > 0) {
+            const targetUid = existing[0].uid;
+            const finalRole = role || existing[0].role || 'practitioner';
             const [updated] = await db.update(users)
-                .set({ email, displayName, role, photoURL, updatedAt: new Date() })
-                .where(eq(users.uid, uid))
+                .set({
+                    email: normalizedEmail || existing[0].email,
+                    displayName: displayName || existing[0].displayName,
+                    role: finalRole,
+                    photoURL: photoURL !== undefined ? photoURL : existing[0].photoURL,
+                    updatedAt: new Date()
+                })
+                .where(eq(users.uid, targetUid))
                 .returning();
             return res.json(updated);
         } else {
             const [inserted] = await db.insert(users)
-                .values({ uid, email, displayName, role, photoURL })
+                .values({ uid, email: normalizedEmail, displayName, role: role || 'practitioner', photoURL })
                 .returning();
             return res.json(inserted);
         }
@@ -55,7 +215,7 @@ app.post('/api/users', async (req, res) => {
     }
 });
 
-// Get User
+// Get User by UID
 app.get('/api/users/:uid', async (req, res) => {
     try {
         const { uid } = req.params;
@@ -65,6 +225,20 @@ app.get('/api/users/:uid', async (req, res) => {
     } catch (error) {
         console.error('Error fetching user:', error);
         res.status(500).json({ error: 'Failed to fetch user', message: String(error) });
+    }
+});
+
+// Get User by Email
+app.get('/api/users/by-email/:email', async (req, res) => {
+    try {
+        const { email } = req.params;
+        const normalized = decodeURIComponent(email).trim().toLowerCase();
+        const [user] = await db.select().from(users).where(eq(users.email, normalized));
+        if (!user) return res.status(404).json({ error: 'User not found' });
+        res.json(user);
+    } catch (error) {
+        console.error('Error fetching user by email:', error);
+        res.status(500).json({ error: 'Failed to fetch user by email', message: String(error) });
     }
 });
 
@@ -116,15 +290,22 @@ app.put('/api/patients/:id', async (req, res) => {
         const { id } = req.params;
         const data = req.body;
         const { practitionerId, name, age, sex, cause, ...rest } = data;
-        const medicalData = rest;
+
+        const [existing] = await db.select().from(patients).where(eq(patients.id, id));
+        if (!existing) {
+            return res.status(404).json({ error: 'Patient not found' });
+        }
+
+        const existingMedical = (existing.medicalData as Record<string, any>) || {};
+        const mergedMedicalData = { ...existingMedical, ...rest };
 
         const [updated] = await db.update(patients)
             .set({
-                name,
-                age,
-                sex,
-                cause,
-                medicalData,
+                name: name !== undefined ? name : existing.name,
+                age: age !== undefined && age !== null && age !== '' ? String(age) : existing.age,
+                sex: sex !== undefined ? sex : existing.sex,
+                cause: cause !== undefined ? cause : existing.cause,
+                medicalData: mergedMedicalData,
                 updatedAt: new Date()
             })
             .where(eq(patients.id, id))
@@ -134,6 +315,21 @@ app.put('/api/patients/:id', async (req, res) => {
     } catch (error) {
         console.error('Error updating patient:', error);
         res.status(500).json({ error: 'Failed to update patient', message: String(error) });
+    }
+});
+
+// Delete Patient
+app.delete('/api/patients/:id', async (req, res) => {
+    try {
+        const { id } = req.params;
+        const deleted = await db.delete(patients).where(eq(patients.id, id)).returning();
+        if (deleted.length === 0) {
+            return res.status(404).json({ error: 'Patient not found' });
+        }
+        res.json({ success: true, id });
+    } catch (error) {
+        console.error('Error deleting patient:', error);
+        res.status(500).json({ error: 'Failed to delete patient', message: String(error) });
     }
 });
 
@@ -157,19 +353,25 @@ app.get('/api/patients', async (req, res) => {
     }
 });
 
-// Get Patient Detail (with UID/email fallback)
+// Get Patient Detail (exact match priority, then UID/name/email fallback)
 app.get('/api/patients/:id', async (req, res) => {
     try {
         const { id } = req.params;
-        const searchStr = String(id).toLowerCase();
-        
+        const searchStr = String(id).trim().toLowerCase();
+
         const allPatients = await db.select().from(patients);
-        const patient = allPatients.find(p => 
-            p.id.toLowerCase() === searchStr ||
-            p.id.toLowerCase().includes(searchStr) ||
-            p.name.toLowerCase().includes(searchStr) ||
-            ((p.medicalData as any)?.email && (p.medicalData as any).email.toLowerCase() === searchStr)
-        );
+        const patient =
+            allPatients.find(p => p.id.toLowerCase() === searchStr) ||
+            allPatients.find(
+                p =>
+                    (p.medicalData as any)?.email &&
+                    String((p.medicalData as any).email).toLowerCase() === searchStr
+            ) ||
+            allPatients.find(
+                p =>
+                    p.id.toLowerCase().includes(searchStr) ||
+                    p.name.toLowerCase().includes(searchStr)
+            );
 
         if (!patient) return res.status(404).json({ error: 'Patient not found' });
 
@@ -423,64 +625,9 @@ try {
     console.warn('Could not load ML metadata (model may not be trained yet):', e);
 }
 
-// Helper: encode questionnaire answers into the feature vector
+// Helper: encode questionnaire answers (supports both AddPatient camelCase & CSV snake_case)
 function encodeFeatures(answers: any): number[] {
-    const vector = new Array(featureColumns.length).fill(0);
-
-    for (let i = 0; i < featureColumns.length; i++) {
-        const col = featureColumns[i];
-
-        // Numeric columns
-        if (col === 'age') {
-            vector[i] = parseFloat(answers.age) || 0;
-        } else if (col === 'duration_value') {
-            vector[i] = parseFloat(answers.duration_value) || 0;
-        } else if (col === 'episode_duration_value') {
-            vector[i] = parseFloat(answers.episode_duration_value) || 0;
-        }
-        // Multi-select columns (e.g., "comorbidities__Diabetes")
-        else if (col.includes('__')) {
-            const [field, value] = col.split('__');
-            const answer = answers[field];
-            if (answer) {
-                // answer can be a string (semicolon-separated) or an array
-                const vals = Array.isArray(answer) ? answer : String(answer).split(';').map((s: string) => s.trim());
-                if (vals.includes(value)) {
-                    vector[i] = 1.0;
-                }
-            }
-        }
-        // Single-select categorical columns (e.g., "sex_Female")
-        else if (col.includes('_')) {
-            // Find the field name and value: "onset_Sudden" -> field="onset", value="Sudden"
-            // But be careful: some fields have underscores in their names like "drug_history_category"
-            // Strategy: try matching against known single-select field prefixes
-            const singleFields = [
-                'sex', 'presenting_symptom', 'onset', 'duration_unit',
-                'sensation_type', 'episodic_or_persistent',
-                'episode_duration_unit', 'remission_between_episodes',
-                'head_movement_triggered_or_aggravated', 'recent_head_injury',
-                'hearing_loss_laterality', 'hearing_loss_onset',
-                'hearing_loss_timing', 'hearing_loss_progression',
-                'drug_history_category', 'drug_history_detail',
-                'post_onset_medication'
-            ];
-
-            for (const field of singleFields) {
-                const prefix = field + '_';
-                if (col.startsWith(prefix)) {
-                    const expectedValue = col.substring(prefix.length);
-                    const answer = answers[field];
-                    if (answer && String(answer).trim() === expectedValue) {
-                        vector[i] = 1.0;
-                    }
-                    break;
-                }
-            }
-        }
-    }
-
-    return vector;
+    return encodeFeaturesForModel(answers, featureColumns);
 }
 
 // GET endpoint to return available diagnoses and feature info
@@ -493,7 +640,7 @@ app.get('/api/ml/info', (req, res) => {
     });
 });
 
-// POST predict endpoint — accepts questionnaire answers
+// POST predict endpoint — accepts questionnaire answers or 123-feature vector
 app.post('/api/predict', async (req, res) => {
     try {
         const answers = req.body;
@@ -502,9 +649,14 @@ app.post('/api/predict', async (req, res) => {
             return res.status(400).json({ error: 'Missing questionnaire answers in request body' });
         }
 
-        // Support legacy format (task/featureSet/features array)
+        // Raw float vector format (must match expected model dimension)
         if (answers.features && Array.isArray(answers.features)) {
-            // Legacy mode: use features array directly
+            if (featureColumns.length > 0 && answers.features.length !== featureColumns.length) {
+                return res.status(400).json({
+                    error: `Invalid feature vector length: received ${answers.features.length}, expected ${featureColumns.length}. Send questionnaire object fields instead.`
+                });
+            }
+
             const modelName = 'vertigo_diagnosis';
             const modelPath = path.join(__dirname, 'ml', 'models', `${modelName}.onnx`);
 

@@ -30,8 +30,8 @@ export interface User extends FirebaseUser {
 interface AuthContextType {
   user: User | null;
   loading: boolean;
-  signUp: (email: string, password: string, fullName: string, role: UserRole, profileImageURL?: string) => Promise<void>;
-  signIn: (email: string, password: string) => Promise<void>;
+  signUp: (email: string, password: string, fullName: string, role: UserRole, profileImageURL?: string, phoneNumber?: string) => Promise<void>;
+  signIn: (email: string, password: string, preferredRole?: UserRole) => Promise<void>;
   resetPassword: (email: string) => Promise<void>;
   logout: () => Promise<void>;
   updateUserProfile: (displayName?: string, photoURL?: string) => Promise<void>;
@@ -56,6 +56,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({
   //    and use a fake logged-in user for testing.
   //    Change `role` below to "patient" to test the patient flow.
   const DEV_MOCK_USER = false;
+  const isDevMock = DEV_MOCK_USER || (typeof window !== "undefined" && window.localStorage?.getItem("DEV_MOCK_AUTH") === "true");
   const MOCK_USER: User = {
     uid: "dev-test-uid-123",
     email: "devtest@vertease.com",
@@ -117,8 +118,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({
   };
 
   useEffect(() => {
-    if (DEV_MOCK_USER) {
-      console.log("Using Mock Auth for development");
+    if (isDevMock) {
+      console.log("Using Mock Auth for development / E2E verification");
       setUser(MOCK_USER);
       setLoading(false);
       return; 
@@ -195,7 +196,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({
     password: string,
     fullName: string,
     role: UserRole,
-    profileImageURL?: string
+    profileImageURL?: string,
+    phoneNumber?: string
   ) => {
     try {
       setLoading(true);
@@ -222,6 +224,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({
           displayName: fullName,
           role,
           photoURL: profileImageURL || null,
+          phoneNumber: phoneNumber || null,
         }),
       });
 
@@ -249,15 +252,36 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({
     } catch (error: any) {
       console.warn("Firebase signup error, using dev fallback:", error?.message || error);
       try {
-        const fallbackUid = `user-${Date.now()}`;
+        const cleanEmail = email.trim().toLowerCase();
+        const fallbackUid = `user-${cleanEmail.replace(/[^a-z0-9]/g, '')}`;
         const fallbackUser: User = {
           uid: fallbackUid,
-          email,
+          email: cleanEmail,
           displayName: fullName,
           role: role,
           photoURL: profileImageURL || null,
+          phoneNumber: phoneNumber || null,
           emailVerified: true,
         } as unknown as User;
+
+        try {
+          await fetch(`${API_BASE_URL}/users`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              uid: fallbackUid,
+              email: cleanEmail,
+              displayName: fullName,
+              role,
+              photoURL: profileImageURL || null,
+              phoneNumber: phoneNumber || null,
+            }),
+          });
+        } catch (dbErr) {
+          console.warn("Failed to save fallback user to DB:", dbErr);
+        }
 
         await AsyncStorage.setItem("userId", fallbackUid);
         await AsyncStorage.setItem("userRole", role);
@@ -273,10 +297,28 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({
   };
 
   // Sign in function
-  const signIn = async (email: string, password: string) => {
+  const signIn = async (email: string, password: string, preferredRole?: UserRole) => {
     try {
       setLoading(true);
       const cleanEmail = email.trim().toLowerCase();
+
+      // 1. Check Neon DB first by email to see if this user already exists with an assigned role
+      let dbRole: UserRole | undefined;
+      let dbDisplayName: string | undefined;
+      try {
+        const dbRes = await fetch(`${API_BASE_URL}/users/by-email/${encodeURIComponent(cleanEmail)}`);
+        if (dbRes.ok) {
+          const dbData = await dbRes.json();
+          if (dbData?.role) {
+            dbRole = dbData.role as UserRole;
+          }
+          if (dbData?.displayName) {
+            dbDisplayName = dbData.displayName;
+          }
+        }
+      } catch (dbCheckErr) {
+        console.warn("Could not query DB by email during sign in:", dbCheckErr);
+      }
 
       // Handle predefined test user credentials: test@gmail.com, doctor@gmail.com, patient@gmail.com
       if (
@@ -288,7 +330,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({
           ? "patient"
           : (cleanEmail.includes("doctor")
               ? "practitioner"
-              : (((await AsyncStorage.getItem("userRole")) as UserRole) || "practitioner"));
+              : (preferredRole || dbRole || (((await AsyncStorage.getItem("userRole")) as UserRole) || "practitioner")));
 
         const testUserObj: User = {
           uid: `test-user-${cleanEmail.replace(/[^a-z0-9]/g, "")}`,
@@ -327,7 +369,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({
         const userCredential = await signInWithEmailAndPassword(auth, email, password);
 
         const userData = await fetchUserFromBackend(userCredential.user);
-        const resolvedRole = (userData && userData.role) ? userData.role : ((await AsyncStorage.getItem("userRole")) as UserRole || "patient");
+        const resolvedRole: UserRole = dbRole || (userData && userData.role) || preferredRole || ((await AsyncStorage.getItem("userRole")) as UserRole) || "practitioner";
 
         await AsyncStorage.setItem("userId", userCredential.user.uid);
         await AsyncStorage.setItem("userRole", resolvedRole);
@@ -336,14 +378,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({
       } catch (fbError: any) {
         console.warn("Firebase signIn fallback activated:", fbError?.message || fbError);
 
-        // Fallback for custom / dev users
-        const storedRole = ((await AsyncStorage.getItem("userRole")) as UserRole) || "patient";
+        // Fallback for custom / dev users: prioritize DB role > preferredRole > AsyncStorage > practitioner
+        const resolvedRole: UserRole = dbRole || preferredRole || ((await AsyncStorage.getItem("userRole")) as UserRole) || "practitioner";
         const fallbackUid = `user-${cleanEmail.replace(/[^a-z0-9]/g, '')}`;
         const fallbackUser: User = {
           uid: fallbackUid,
           email: cleanEmail,
-          displayName: cleanEmail.split('@')[0],
-          role: storedRole,
+          displayName: dbDisplayName || cleanEmail.split('@')[0],
+          role: resolvedRole,
           photoURL: null,
           emailVerified: true,
         } as unknown as User;
@@ -356,7 +398,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({
               uid: fallbackUser.uid,
               email: fallbackUser.email,
               displayName: fallbackUser.displayName,
-              role: fallbackUser.role,
+              role: resolvedRole,
               photoURL: null
             })
           });
@@ -365,7 +407,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({
         }
 
         await AsyncStorage.setItem("userId", fallbackUser.uid);
-        await AsyncStorage.setItem("userRole", storedRole);
+        await AsyncStorage.setItem("userRole", resolvedRole);
         setUser(fallbackUser);
       }
     } finally {

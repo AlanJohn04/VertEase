@@ -1,4 +1,4 @@
-import React, { useState, useCallback } from "react";
+import React, { useState, useCallback, useEffect } from "react";
 import {
   StyleSheet, Text, View, TextInput, Pressable, Image,
   TouchableOpacity, Alert, StatusBar, ActivityIndicator,
@@ -13,16 +13,20 @@ import Button from "../../components/shared/Button";
 import { useAuth, UserRole } from "../../api/AuthContext";
 import { uploadImageToFirebase } from "../../utils/imageUpload";
 import { getAuthInstance } from "../../api/firebaseConfig";
+import { API_BASE_URL } from "../../api/config";
 import { Colors, Shadows, BorderRadius, Typography, Spacing } from "../../constants/theme";
 
 export default function SignUp() {
   const router = useRouter();
-  const [userRole, setUserRole] = useState<UserRole>("patient");
+  const params = useLocalSearchParams<{ role?: string }>();
+  const [userRole, setUserRole] = useState<UserRole>(
+    params?.role === "patient" ? "patient" : "practitioner"
+  );
   const [fullName, setFullName] = useState("");
   const [email, setEmail] = useState("");
+  const [phoneNumber, setPhoneNumber] = useState("");
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
-  const [otp, setOtp] = useState("");
   const [specialty, setSpecialty] = useState("");
   const [profileImage, setProfileImage] = useState<string | null>(null);
   const [imageFile, setImageFile] = useState<ImagePicker.ImagePickerAsset | null>(null);
@@ -56,7 +60,10 @@ export default function SignUp() {
     if (!fullName.trim()) { setError("Please enter your full name"); return false; }
     if (!email.trim()) { setError("Please enter your email address"); return false; }
     const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-    if (!emailRegex.test(email)) { setError("Please enter a valid email address"); return false; }
+    if (!emailRegex.test(email.trim())) { setError("Please enter a valid email address"); return false; }
+    if (!phoneNumber.trim()) { setError("Please enter your phone number"); return false; }
+    const rawDigits = phoneNumber.replace(/\D/g, "");
+    if (rawDigits.length < 10) { setError("Please enter a valid phone number (at least 10 digits)"); return false; }
     if (!password) { setError("Please enter a password"); return false; }
     if (password.length < 6) { setError("Password must be at least 6 characters"); return false; }
     if (password !== confirmPassword) { setError("Passwords do not match"); return false; }
@@ -68,8 +75,9 @@ export default function SignUp() {
   const handleSignUp = async () => {
     if (!validateForm()) return;
     setIsLoading(true);
+    setError("");
     try {
-      const userCredential = await signUp(email, password, fullName, userRole, "");
+      await signUp(email.trim().toLowerCase(), password, fullName, userRole, "", phoneNumber.trim());
       let imageUrl = "";
       const auth = getAuthInstance();
       const currentUser = auth.currentUser;
@@ -84,7 +92,7 @@ export default function SignUp() {
         },
       ]);
     } catch (error: any) {
-      setError(error.message);
+      setError(error.message || "Failed to create account");
     } finally {
       setIsLoading(false);
     }
@@ -130,14 +138,53 @@ export default function SignUp() {
         </View>
 
         {/* Role Selection */}
-        <View style={styles.roleSelectionContainer}>
-          <Text style={styles.roleText}>Are you a medical practitioner</Text>
-          <TouchableOpacity onPress={() => setUserRole("practitioner")} style={styles.radioWrapper}>
-            <Ionicons name={userRole === "practitioner" ? "radio-button-on" : "radio-button-off"} size={24} color={Colors.primary} />
+        <View style={styles.roleSelectorBox}>
+          <TouchableOpacity
+            style={[
+              styles.roleSelectorTab,
+              userRole === "practitioner" && styles.roleSelectorTabActive,
+            ]}
+            onPress={() => setUserRole("practitioner")}
+            activeOpacity={0.8}
+          >
+            <Ionicons
+              name="medkit"
+              size={18}
+              color={userRole === "practitioner" ? Colors.white : Colors.primary}
+              style={{ marginRight: 6 }}
+            />
+            <Text
+              style={[
+                styles.roleSelectorTabText,
+                userRole === "practitioner" && styles.roleSelectorTabTextActive,
+              ]}
+            >
+              Medical Practitioner
+            </Text>
           </TouchableOpacity>
-          <Text style={styles.roleText}>. Or a Patient</Text>
-          <TouchableOpacity onPress={() => setUserRole("patient")} style={styles.radioWrapper}>
-            <Ionicons name={userRole === "patient" ? "radio-button-on" : "radio-button-off"} size={24} color={Colors.primary} />
+
+          <TouchableOpacity
+            style={[
+              styles.roleSelectorTab,
+              userRole === "patient" && styles.roleSelectorTabActive,
+            ]}
+            onPress={() => setUserRole("patient")}
+            activeOpacity={0.8}
+          >
+            <Ionicons
+              name="heart"
+              size={18}
+              color={userRole === "patient" ? Colors.white : Colors.info}
+              style={{ marginRight: 6 }}
+            />
+            <Text
+              style={[
+                styles.roleSelectorTabText,
+                userRole === "patient" && styles.roleSelectorTabTextActive,
+              ]}
+            >
+              Patient
+            </Text>
           </TouchableOpacity>
         </View>
 
@@ -166,28 +213,57 @@ export default function SignUp() {
 
         {/* Form */}
         <View style={styles.form}>
-          {[
-            { label: "Enter username", icon: "person-outline", value: fullName, setter: setFullName, placeholder: "Username", kb: "default" as const },
-            { label: "Enter your email", icon: "mail-outline", value: email, setter: setEmail, placeholder: "your@email.com", kb: "email-address" as const },
-            { label: "Verify email – please enter OTP:", icon: "chatbubble-ellipses-outline", value: otp, setter: setOtp, placeholder: "123456", kb: "numeric" as const },
-          ].map((field, i) => (
-            <View key={i} style={styles.inputGroup}>
-              <Text style={styles.label}>{field.label}</Text>
-              <View style={styles.inputWrap}>
-                <Ionicons name={field.icon as any} size={18} color={Colors.textMuted} style={styles.inputIcon} />
-                <TextInput
-                  style={styles.input}
-                  placeholder={field.placeholder}
-                  placeholderTextColor={Colors.textMuted}
-                  value={field.value}
-                  onChangeText={field.setter}
-                  keyboardType={field.kb}
-                  autoCapitalize={field.kb === "email-address" ? "none" : "words"}
-                  editable={!isLoading}
-                />
-              </View>
+          {/* Username */}
+          <View style={styles.inputGroup}>
+            <Text style={styles.label}>Enter username</Text>
+            <View style={styles.inputWrap}>
+              <Ionicons name="person-outline" size={18} color={Colors.textMuted} style={styles.inputIcon} />
+              <TextInput
+                style={styles.input}
+                placeholder="Username"
+                placeholderTextColor={Colors.textMuted}
+                value={fullName}
+                onChangeText={setFullName}
+                editable={!isLoading}
+              />
             </View>
-          ))}
+          </View>
+
+          {/* Email */}
+          <View style={styles.inputGroup}>
+            <Text style={styles.label}>Enter your email</Text>
+            <View style={styles.inputWrap}>
+              <Ionicons name="mail-outline" size={18} color={Colors.textMuted} style={styles.inputIcon} />
+              <TextInput
+                style={styles.input}
+                placeholder="your@email.com"
+                placeholderTextColor={Colors.textMuted}
+                value={email}
+                onChangeText={setEmail}
+                keyboardType="email-address"
+                autoCapitalize="none"
+                editable={!isLoading}
+              />
+            </View>
+          </View>
+
+          {/* Phone Number */}
+          <View style={styles.inputGroup}>
+            <Text style={styles.label}>Enter phone number</Text>
+            <View style={styles.inputWrap}>
+              <Ionicons name="call-outline" size={18} color={Colors.textMuted} style={styles.inputIcon} />
+              <TextInput
+                style={styles.input}
+                placeholder="e.g. 9151112233 or +91..."
+                placeholderTextColor={Colors.textMuted}
+                value={phoneNumber}
+                onChangeText={setPhoneNumber}
+                keyboardType="phone-pad"
+                maxLength={16}
+                editable={!isLoading}
+              />
+            </View>
+          </View>
 
           {[
             { label: "Create password", value: password, setter: setPassword, placeholder: "Min 6 characters" },
@@ -336,19 +412,33 @@ const styles = StyleSheet.create({
   loadingWrap: { alignItems: "center", marginVertical: Spacing.xxl },
   loadingLabel: { ...Typography.callout, color: Colors.textMuted, marginTop: Spacing.sm },
   buttonWrap: { paddingBottom: 40 },
-  roleSelectionContainer: {
+  roleSelectorBox: {
+    flexDirection: "row",
+    backgroundColor: "#F1F5F9",
+    borderRadius: BorderRadius.md,
+    padding: 4,
+    marginBottom: Spacing.xxl,
+    marginHorizontal: Spacing.sm,
+  },
+  roleSelectorTab: {
+    flex: 1,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
-    marginBottom: Spacing.xxl,
-    flexWrap: "wrap",
+    paddingVertical: 12,
+    borderRadius: BorderRadius.sm,
   },
-  roleText: {
-    ...Typography.body,
-    color: Colors.textPrimary,
+  roleSelectorTabActive: {
+    backgroundColor: Colors.primary,
   },
-  radioWrapper: {
-    paddingHorizontal: 5,
+  roleSelectorTabText: {
+    fontSize: 14,
+    fontWeight: "600",
+    color: Colors.textSecondary,
+  },
+  roleSelectorTabTextActive: {
+    color: Colors.white,
+    fontWeight: "700",
   },
   checkboxContainer: {
     flexDirection: "row",

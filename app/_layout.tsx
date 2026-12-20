@@ -1,15 +1,34 @@
 import { Stack } from "expo-router";
 import { AuthProvider } from "../api/AuthContext";
 import { useEffect } from "react";
-import { LogBox } from "react-native";
+import { LogBox, Platform } from "react-native";
+import { useFonts } from "expo-font";
+import { Ionicons } from "@expo/vector-icons";
 import ProtectedRoute from "../components/auth/ProtectedRoute";
 import "../global.css";
 
 export default function RootLayout() {
+  const [fontsLoaded] = useFonts({
+    ...Ionicons.font,
+  });
+
   useEffect(() => {
     LogBox.ignoreLogs([
       "AsyncStorage has been extracted from react-native core",
+      "props.pointerEvents is deprecated",
+      '"shadow*" style props are deprecated',
+      "6000ms timeout exceeded",
     ]);
+
+    if (Platform.OS === "web" && typeof window !== "undefined") {
+      const handleRejection = (event: PromiseRejectionEvent) => {
+        if (event.reason?.message?.includes("6000ms timeout exceeded")) {
+          event.preventDefault();
+        }
+      };
+      window.addEventListener("unhandledrejection", handleRejection);
+      return () => window.removeEventListener("unhandledrejection", handleRejection);
+    }
   }, []);
 
   return (
@@ -24,9 +43,7 @@ export default function RootLayout() {
           <Stack.Screen name="login" />
           <Stack.Screen name="SignIn" />
           <Stack.Screen name="SignUp" />
-          <Stack.Screen name="signup" />
           <Stack.Screen name="Terms" />
-          <Stack.Screen name="terms" />
 
           {/* Auth screens */}
           <Stack.Screen name="(auth)/SignIn" />

@@ -17,7 +17,7 @@ import {
 } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import { useRouter, useFocusEffect } from "expo-router";
-import { useAuth } from "../../api/AuthContext";
+import { useAuth, UserRole } from "../../api/AuthContext";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { Checkbox } from "react-native-paper";
 import { Colors, BorderRadius, Spacing } from "../../constants/theme";
@@ -25,6 +25,7 @@ import LogoAnimation from "../../components/LogoAnimation";
 
 export default function SignIn() {
   const router = useRouter();
+  const [selectedRole, setSelectedRole] = useState<UserRole>("practitioner");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [isLoading, setIsLoading] = useState(false);
@@ -88,8 +89,8 @@ export default function SignIn() {
     setError("");
     setIsLoading(true);
     try {
-      await signIn(email, password);
-      const storedRole = await AsyncStorage.getItem("userRole");
+      await signIn(email, password, selectedRole);
+      const storedRole = ((await AsyncStorage.getItem("userRole")) as UserRole) || selectedRole;
       setShowAuthModal(false);
       if (storedRole === "patient") {
         router.replace("/(patient)/PatientHome");
@@ -207,6 +208,55 @@ export default function SignIn() {
                 <Text style={styles.errorText}>{error}</Text>
               </View>
             ) : null}
+
+            {/* Role Selection Tabs */}
+            <View style={styles.roleTabsWrap}>
+              <TouchableOpacity
+                style={[
+                  styles.roleTab,
+                  selectedRole === "practitioner" && styles.roleTabActive,
+                ]}
+                onPress={() => setSelectedRole("practitioner")}
+              >
+                <Ionicons
+                  name="medkit-outline"
+                  size={16}
+                  color={selectedRole === "practitioner" ? Colors.white : Colors.textSecondary}
+                  style={{ marginRight: 6 }}
+                />
+                <Text
+                  style={[
+                    styles.roleTabText,
+                    selectedRole === "practitioner" && styles.roleTabTextActive,
+                  ]}
+                >
+                  Practitioner
+                </Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={[
+                  styles.roleTab,
+                  selectedRole === "patient" && styles.roleTabActive,
+                ]}
+                onPress={() => setSelectedRole("patient")}
+              >
+                <Ionicons
+                  name="heart-outline"
+                  size={16}
+                  color={selectedRole === "patient" ? Colors.white : Colors.textSecondary}
+                  style={{ marginRight: 6 }}
+                />
+                <Text
+                  style={[
+                    styles.roleTabText,
+                    selectedRole === "patient" && styles.roleTabTextActive,
+                  ]}
+                >
+                  Patient
+                </Text>
+              </TouchableOpacity>
+            </View>
 
             {/* Email Field */}
             <View style={styles.inputGroup}>
@@ -506,5 +556,32 @@ const styles = StyleSheet.create({
     fontSize: 14,
     color: Colors.textMuted,
     marginTop: Spacing.sm,
+  },
+  roleTabsWrap: {
+    flexDirection: "row",
+    backgroundColor: "#F1F5F9",
+    borderRadius: BorderRadius.md,
+    padding: 4,
+    marginBottom: Spacing.xl,
+  },
+  roleTab: {
+    flex: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    paddingVertical: 11,
+    borderRadius: BorderRadius.sm,
+  },
+  roleTabActive: {
+    backgroundColor: Colors.primary,
+  },
+  roleTabText: {
+    fontSize: 14,
+    fontWeight: "600",
+    color: Colors.textSecondary,
+  },
+  roleTabTextActive: {
+    color: Colors.white,
+    fontWeight: "700",
   },
 });
