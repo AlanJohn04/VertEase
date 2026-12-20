@@ -24,13 +24,15 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 import { Spacing, BorderRadius, Typography } from "@/constants/theme";
 import { Ionicons } from "@expo/vector-icons";
 import { adaptFormDataToClinicalIntake, extractTiTrATEVariables } from "@/utils/intakeAdapter";
-import { TiTrATEVariables, HitExamResult, VertigoClassificationResult } from "@/types/clinicalIntake";
+import { TiTrATEVariables, HitExamResult, OtoneurologicalExamRecord, VertigoClassificationResult } from "@/types/clinicalIntake";
 import { TiTrATESupplementModal } from "@/components/intake/TiTrATESupplementModal";
 import { HitCameraCaptureModal } from "@/components/exam/HitCameraCaptureModal";
 import { ClassificationSummaryModal } from "@/components/exam/ClassificationSummaryModal";
+import { OtoneurologicalExamModal } from "@/components/exam/OtoneurologicalExamModal";
 import { ScrollableNumberPicker } from "@/components/shared/ScrollableNumberPicker";
 import { VertigoClassifier } from "@/services/classifier/vertigoClassifier";
 import { analyzePatientWithGemini } from "@/services/ai/geminiClinicalAnalysis";
+import { verifyDiagnosisWithOtoneuroExam } from "@/services/ai/otoneuroVerification";
 
 const colors = {
   primary: "#4db6ac",
@@ -103,6 +105,8 @@ const AddPatient: React.FC = () => {
   const [classificationResult, setClassificationResult] = useState<VertigoClassificationResult | null>(null);
   const [currentTiTrATE, setCurrentTiTrATE] = useState<TiTrATEVariables | null>(null);
   const [isAnalyzingGemini, setIsAnalyzingGemini] = useState(false);
+  const [showOtoneuroModal, setShowOtoneuroModal] = useState(false);
+  const [isVerifyingOtoneuro, setIsVerifyingOtoneuro] = useState(false);
 
   const [formData, setFormData] = useState({
     id: generatePatientId(),
@@ -182,6 +186,40 @@ const AddPatient: React.FC = () => {
       Alert.alert("Analysis Error", "Unable to complete analysis. Please try again.");
     } finally {
       setIsAnalyzingGemini(false);
+    }
+  };
+
+  const handleOtoneuroVerificationSubmit = async (exam: OtoneurologicalExamRecord) => {
+    if (!classificationResult) return;
+    try {
+      setIsVerifyingOtoneuro(true);
+      const intake = adaptFormDataToClinicalIntake(formData);
+      const verified = await verifyDiagnosisWithOtoneuroExam(intake, classificationResult, exam);
+      setShowOtoneuroModal(false);
+      setClassificationResult(verified);
+      setShowClassificationModal(true);
+
+      try {
+        await handleSubmit(
+          {
+            cause: formData.cause || verified.summaryTitle,
+            tiTrATE: currentTiTrATE || extractTiTrATEVariables(intake),
+            otoneuroExam: exam,
+            ...(exam.cameraHitResult
+              ? { hitExam: exam.cameraHitResult, hitData: exam.cameraHitResult }
+              : {}),
+            classification: verified,
+          },
+          false
+        );
+      } catch (err) {
+        console.warn("Backend verification save failed:", err);
+      }
+    } catch (err) {
+      console.error("Otoneurological verification error:", err);
+      Alert.alert("Verification Error", "Unable to verify with exam data. Please try again.");
+    } finally {
+      setIsVerifyingOtoneuro(false);
     }
   };
 
@@ -1638,10 +1676,25 @@ const AddPatient: React.FC = () => {
       <ClassificationSummaryModal
         visible={showClassificationModal}
         result={classificationResult}
+        onVerifyWithCamera={() => {
+          setShowClassificationModal(false);
+          setShowOtoneuroModal(true);
+        }}
         onClose={() => {
           setShowClassificationModal(false);
           router.replace("/(tabs)/Home");
         }}
+      />
+
+      <OtoneurologicalExamModal
+        visible={showOtoneuroModal}
+        provisionalTitle={classificationResult?.summaryTitle || "Provisional Assessment"}
+        isVerifying={isVerifyingOtoneuro}
+        onClose={() => {
+          setShowOtoneuroModal(false);
+          setShowClassificationModal(true);
+        }}
+        onSubmitVerification={handleOtoneuroVerificationSubmit}
       />
     </KeyboardAvoidingView>
   );

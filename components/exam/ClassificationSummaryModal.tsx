@@ -15,6 +15,7 @@ interface ClassificationSummaryModalProps {
   result: VertigoClassificationResult | null;
   onClose: () => void;
   onPrintOrExport?: () => void;
+  onVerifyWithCamera?: () => void;
 }
 
 export const ClassificationSummaryModal: React.FC<ClassificationSummaryModalProps> = ({
@@ -22,6 +23,7 @@ export const ClassificationSummaryModal: React.FC<ClassificationSummaryModalProp
   result,
   onClose,
   onPrintOrExport,
+  onVerifyWithCamera,
 }) => {
   if (!result) return null;
 
@@ -44,6 +46,53 @@ export const ClassificationSummaryModal: React.FC<ClassificationSummaryModalProp
           </View>
 
           <ScrollView style={styles.body} showsVerticalScrollIndicator={false}>
+            {/* Verification Status Banner (after Stage 2 Otoneurological Exam) */}
+            {result.verificationStatus && (
+              <View
+                style={[
+                  styles.verifyBanner,
+                  result.verificationStatus === 'OVERRIDDEN_CENTRAL_RED_FLAG'
+                    ? styles.verifyBannerOverride
+                    : result.verificationStatus === 'CONFIRMED'
+                    ? styles.verifyBannerConfirmed
+                    : styles.verifyBannerRefined,
+                ]}
+              >
+                <Ionicons
+                  name={
+                    result.verificationStatus === 'OVERRIDDEN_CENTRAL_RED_FLAG'
+                      ? 'alert-circle'
+                      : result.verificationStatus === 'CONFIRMED'
+                      ? 'shield-checkmark'
+                      : 'git-compare'
+                  }
+                  size={18}
+                  color={
+                    result.verificationStatus === 'OVERRIDDEN_CENTRAL_RED_FLAG'
+                      ? '#991B1B'
+                      : result.verificationStatus === 'CONFIRMED'
+                      ? '#065F46'
+                      : '#1E40AF'
+                  }
+                  style={{ marginRight: 8 }}
+                />
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.verifyBannerTitle}>
+                    {result.verificationStatus === 'OVERRIDDEN_CENTRAL_RED_FLAG'
+                      ? 'EXAM OVERRIDE — Central Red Flag Detected'
+                      : result.verificationStatus === 'CONFIRMED'
+                      ? 'Stage 2 Exam Verified — Result Confirmed'
+                      : 'Stage 2 Exam Verified — Diagnosis Refined'}
+                  </Text>
+                  {result.initialProvisionalTitle && (
+                    <Text style={styles.verifyBannerSub}>
+                      Stage 1 (Text-Only): {result.initialProvisionalTitle}
+                    </Text>
+                  )}
+                </View>
+              </View>
+            )}
+
             {/* Urgent Warning Banner if triggered */}
             {result.isCentralRedFlagTriggered && (
               <View style={styles.emergencyBanner}>
@@ -165,6 +214,19 @@ export const ClassificationSummaryModal: React.FC<ClassificationSummaryModalProp
               ))}
             </View>
 
+            {/* Otoneurological Exam Summary (if Stage 2 completed) */}
+            {result.otoneuroSummary && result.otoneuroSummary.length > 0 && (
+              <View style={styles.section}>
+                <Text style={styles.sectionTitle}>Otoneurological Exam Summary (Sections 1–11)</Text>
+                {result.otoneuroSummary.map((line, idx) => (
+                  <View key={idx} style={styles.reasoningBullet}>
+                    <Ionicons name="medkit-outline" size={14} color="#00796B" style={{ marginRight: 6, marginTop: 2 }} />
+                    <Text style={styles.reasoningText}>{line}</Text>
+                  </View>
+                ))}
+              </View>
+            )}
+
             {/* Disclaimer */}
             <View style={styles.disclaimerBox}>
               <Ionicons name="information-circle-outline" size={16} color="#6B7280" style={{ marginRight: 6 }} />
@@ -174,6 +236,16 @@ export const ClassificationSummaryModal: React.FC<ClassificationSummaryModalProp
 
           {/* Footer */}
           <View style={styles.footer}>
+            {onVerifyWithCamera && !result.verificationStatus && (
+              <TouchableOpacity
+                style={styles.verifyBtn}
+                onPress={onVerifyWithCamera}
+                activeOpacity={0.85}
+              >
+                <Ionicons name="videocam" size={16} color="#FFFFFF" style={{ marginRight: 6 }} />
+                <Text style={styles.verifyBtnText}>Verify with Camera &amp; Exam</Text>
+              </TouchableOpacity>
+            )}
             <TouchableOpacity style={styles.closeBtn} onPress={onClose}>
               <Text style={styles.closeBtnText}>Done / Return</Text>
             </TouchableOpacity>
@@ -434,12 +506,57 @@ const styles = StyleSheet.create({
     lineHeight: 15,
     fontStyle: 'italic',
   },
+  verifyBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    borderRadius: 10,
+    padding: 12,
+    marginBottom: 12,
+    borderWidth: 1.25,
+  },
+  verifyBannerConfirmed: {
+    backgroundColor: '#ECFDF5',
+    borderColor: '#10B981',
+  },
+  verifyBannerRefined: {
+    backgroundColor: '#EFF6FF',
+    borderColor: '#3B82F6',
+  },
+  verifyBannerOverride: {
+    backgroundColor: '#FEF2F2',
+    borderColor: '#DC2626',
+  },
+  verifyBannerTitle: {
+    fontSize: 13,
+    fontWeight: '800',
+    color: '#111827',
+  },
+  verifyBannerSub: {
+    fontSize: 11,
+    color: '#475569',
+    marginTop: 2,
+  },
   footer: {
     flexDirection: 'row',
     justifyContent: 'flex-end',
+    flexWrap: 'wrap',
+    gap: 10,
     paddingTop: 10,
     borderTopWidth: 1,
     borderTopColor: '#E5E7EB',
+  },
+  verifyBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#0F766E',
+    paddingVertical: 10,
+    paddingHorizontal: 16,
+    borderRadius: 8,
+  },
+  verifyBtnText: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: '#fff',
   },
   closeBtn: {
     backgroundColor: '#00796B',

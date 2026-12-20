@@ -211,4 +211,137 @@ export interface VertigoClassificationResult {
   generatedAt: string;
   analysisSource?: 'gemini' | 'rule_engine';
   differentialDiagnoses?: { name: string; probability: number; reason?: string }[];
+  verificationStatus?: 'CONFIRMED' | 'REFINED' | 'OVERRIDDEN_CENTRAL_RED_FLAG';
+  initialProvisionalTitle?: string;
+  otoneuroSummary?: string[];
+}
+
+/**
+ * Otoneurological Examination Record — Sections 1 to 11
+ * Mapped verbatim from `Otoneurological examination input.xlsx`
+ */
+export interface OcularCameraObservation {
+  section: 'spontaneous_nystagmus' | 'gaze_evoked_nystagmus' | 'test_of_skew';
+  capturedAt: string;
+  durationSec: number;
+  achievedFps: number;
+  isLowFpsWarning: boolean;
+  sampleCount: number;
+  horizontalGazeRangeDeg: number;
+  verticalGazeRangeDeg: number;
+  rapidGazeTransitions: number;
+  coverEventsDetected: number;
+  meanHorizontalDriftDegPerSec: number;
+  meanVerticalDriftDegPerSec: number;
+  note: string;
+}
+
+export interface OtoneurologicalExamRecord {
+  examTimestamp: string;
+
+  // Section 1 — Spontaneous Nystagmus
+  q1_1_spontaneousPresent: 'Yes' | 'No' | '';
+  q1_2_fastPhaseDirection:
+    | 'Right'
+    | 'Left'
+    | 'Bidirectional'
+    | 'Direction-changing'
+    | 'Upbeat (vertical)'
+    | 'Downbeat (vertical)'
+    | 'Torsional'
+    | '';
+  q1_3_fixationSuppressed:
+    | 'Yes — suppressed (peripheral sign)'
+    | 'No — persists with fixation (central)'
+    | 'Partially suppressed'
+    | '';
+
+  // Section 2 — Gaze-Evoked Nystagmus (GEN)
+  q2_1_genPresent: 'Yes' | 'No' | '';
+  q2_2_gazeDirections: string[]; // Right gaze, Left gaze, Upward gaze, Downward gaze, Bilateral (both horizontal)
+  q2_3_dissociatedNystagmus: 'Yes' | 'No' | '';
+  q2_4_reboundNystagmus: 'Yes' | 'No' | '';
+
+  // Section 3 — Head Impulse Test (HIT)
+  q3_1_hitResult: 'Normal' | 'Abnormal' | '';
+  q3_2_saccadeSide: 'Right' | 'Left' | 'Both sides' | '';
+  q3_cameraHitSource?: 'camera_ai' | 'clinician_manual' | 'camera_plus_override';
+  q3_overrideNote?: string;
+  q3_overrideTimestamp?: string;
+
+  // Section 4 — Test of Skew
+  q4_1_skewPresent: 'Yes' | 'No' | '';
+  q4_2_higherEye: 'Right eye higher' | 'Left eye higher' | '';
+
+  // Section 5 — Dix-Hallpike Manoeuvre
+  q5_1_dixHallpikePerformed: 'Yes' | 'No' | '';
+  q5_2_dixHallpikeResult:
+    | 'Negative bilaterally'
+    | 'Positive — Right ear down'
+    | 'Positive — Left ear down'
+    | 'Positive — bilateral'
+    | '';
+  q5_3_nystagmusCharacter: string[]; // Torsional-vertical..., Purely vertical..., Purely horizontal
+  q5_3_latency: 'Present' | 'Absent' | '';
+  q5_3_fatigable: 'Present' | 'Absent' | '';
+
+  // Section 6 — Supine Roll Test
+  q6_1_supineRollPerformed: 'Yes' | 'Not performed' | '';
+  q6_2_supineRollResult:
+    | 'Negative bilaterally'
+    | 'Positive — Geotropic (nystagmus toward ground)'
+    | 'Positive — Ageotropic (nystagmus toward ceiling)'
+    | '';
+  q6_3_moreIntenseSide: 'Right' | 'Left' | 'Equal both sides' | '';
+
+  // Section 7 — Fistula Test
+  q7_1_fistulaPerformed: 'Yes' | 'Not performed' | '';
+  q7_2_fistulaResult:
+    | 'Negative'
+    | 'Positive — vertigo triggered'
+    | 'Positive — nystagmus triggered'
+    | '';
+  q7_3_fistulaNystagmusDirection: 'Vertical-torsional' | 'Horizontal' | 'Mixed' | '';
+
+  // Section 8 — Romberg Test
+  q8_1_rombergResult:
+    | 'Normal (stable eyes open and closed)'
+    | 'Abnormal eyes closed only (worsens with eye closure)'
+    | 'Abnormal eyes open and closed'
+    | '';
+  q8_2_swayDirection:
+    | 'Ipsilateral (toward affected side)'
+    | 'Contralateral'
+    | 'Forward / backward'
+    | 'Variable'
+    | '';
+  q8_3_distractionEffect:
+    | 'Improves with distraction'
+    | 'No change'
+    | 'Worsens with distraction'
+    | 'Not tested'
+    | '';
+
+  // Section 9 — Unterberger-Fukuda Stepping Test
+  q9_1_unterbergerResult:
+    | 'Normal (< 30° rotation)'
+    | 'Abnormal — rotated > 30°'
+    | 'Not performed'
+    | '';
+  q9_2_rotationDirection: 'Right' | 'Left' | '';
+
+  // Section 10 — Cerebellar Function Tests
+  q10_cerebellarResult: 'Normal' | 'Abnormal Left' | 'Abnormal Right' | 'Not tested' | '';
+
+  // Section 11 — Cranial Nerve Examination
+  cn2: 'Normal' | 'Abnormal' | '';
+  cn3_4_6: 'Normal' | 'Abnormal' | '';
+  cn5: 'Normal' | 'Abnormal' | '';
+  cn7: 'Normal' | 'Abnormal' | '';
+  cn8: 'Normal' | 'Abnormal' | '';
+  cn9_10: 'Normal' | 'Abnormal' | '';
+
+  // Optional raw Camera AI prototype observations (Sections 1, 2, 3, 4)
+  cameraObservations?: OcularCameraObservation[];
+  cameraHitResult?: HitExamResult;
 }
