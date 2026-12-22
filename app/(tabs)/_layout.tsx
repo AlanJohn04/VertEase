@@ -14,8 +14,8 @@ export default function TabLayout() {
         tabBarStyle: {
           backgroundColor: Colors.white,
           borderTopWidth: 0,
-          height: Platform.OS === "ios" ? 88 : 64,
-          paddingBottom: Platform.OS === "ios" ? 28 : 8,
+          height: Platform.OS === "ios" ? 88 : 70,
+          paddingBottom: Platform.OS === "ios" ? 28 : 12,
           paddingTop: 8,
           ...Shadows.md,
         },
@@ -53,11 +53,20 @@ export default function TabLayout() {
         }}
       />
       <Tabs.Screen
-        name="Diagnose"
+        name="Toolkit"
         options={{
-          tabBarLabel: "Diagnose",
+          tabBarLabel: "Toolkit",
           tabBarIcon: ({ color }) => (
             <Ionicons name="medkit" color={color} size={22} />
+          ),
+        }}
+      />
+      <Tabs.Screen
+        name="Exercises"
+        options={{
+          tabBarLabel: "VRT Exercises",
+          tabBarIcon: ({ color }) => (
+            <Ionicons name="fitness" color={color} size={22} />
           ),
         }}
       />

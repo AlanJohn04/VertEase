@@ -6,15 +6,10 @@ import {
   ScrollView,
   TouchableOpacity,
   ActivityIndicator,
-  Platform,
 } from "react-native";
 import { useLocalSearchParams, useRouter } from "expo-router";
-import { Ionicons } from "@expo/vector-icons";
-import Markdown from "react-native-markdown-display";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { API_BASE_URL } from "@/api/config";
-import { fetchHybridDiagnosis, HybridPredictionResult } from "@/utils/mlPrediction";
-import { Colors, Shadows, BorderRadius, Typography, Spacing } from "@/constants/theme";
 
 const formatField = (key: string, value: any) => {
   if (value === null || value === undefined || value === "") return "Not specified";
@@ -74,13 +69,14 @@ const getFieldLabel = (key: string) => {
   return (labels as any)[key] || key.charAt(0).toUpperCase() + key.slice(1).replace(/([A-Z])/g, ' $1');
 };
 
+import { fetchPatientMLPrediction, MLPredictionResult } from "@/utils/mlPrediction";
+
 const PatientDetail = () => {
   const { id } = useLocalSearchParams();
   const router = useRouter();
   const [patient, setPatient] = useState<any>(null);
-  const [hybridResult, setHybridResult] = useState<HybridPredictionResult | null>(null);
+  const [mlResult, setMlResult] = useState<MLPredictionResult | null>(null);
   const [loading, setLoading] = useState(true);
-  const [refreshingAI, setRefreshingAI] = useState(false);
 
   useEffect(() => {
     loadPatientData();
@@ -89,7 +85,7 @@ const PatientDetail = () => {
   const loadPatientData = async () => {
     try {
       setLoading(true);
-      console.log("Fetching patient detail for ID:", id);
+      console.log("Fetching patient detail from Neon API for ID:", id);
       
       let formattedPatient: any = null;
       const response = await fetch(`${API_BASE_URL}/patients/${id}`);
@@ -110,8 +106,8 @@ const PatientDetail = () => {
 
       if (formattedPatient) {
         setPatient(formattedPatient);
-        const hybrid = await fetchHybridDiagnosis(formattedPatient);
-        setHybridResult(hybrid);
+        const prediction = await fetchPatientMLPrediction(formattedPatient);
+        setMlResult(prediction);
       }
     } catch (error) {
       console.error("Error loading patient data:", error);
@@ -120,24 +116,11 @@ const PatientDetail = () => {
     }
   };
 
-  const handleRefreshHybridAI = async () => {
-    if (!patient) return;
-    try {
-      setRefreshingAI(true);
-      const updated = await fetchHybridDiagnosis(patient);
-      if (updated) setHybridResult(updated);
-    } catch (e) {
-      console.error("Error refreshing Hybrid AI:", e);
-    } finally {
-      setRefreshingAI(false);
-    }
-  };
-
   if (loading) {
     return (
       <View style={styles.loadingContainer}>
-        <ActivityIndicator size="large" color={Colors.primary} />
-        <Text style={styles.loadingText}>Running 50:50 ML + LLM Hybrid Diagnostic Analysis...</Text>
+        <ActivityIndicator size="large" color="#429D7E" />
+        <Text style={styles.loadingText}>Loading patient data & ML prediction...</Text>
       </View>
     );
   }
@@ -146,12 +129,18 @@ const PatientDetail = () => {
     return (
       <View style={styles.errorContainer}>
         <Text style={styles.errorText}>Patient not found</Text>
-        <TouchableOpacity style={styles.backButton} onPress={() => router.back()}>
-          <Text style={styles.backButtonText}>Go Back</Text>
+        <TouchableOpacity
+          style={styles.button}
+          onPress={() => router.back()}
+        >
+          <Text style={styles.buttonText}>Go Back</Text>
         </TouchableOpacity>
       </View>
     );
   }
+
+  // Fields to exclude from rendering
+  const excludeFields = ['id'];
 
   // Group fields logically
   const fieldGroups = [
@@ -186,169 +175,111 @@ const PatientDetail = () => {
   ];
 
   return (
-    <ScrollView style={styles.container} contentContainerStyle={{ paddingBottom: 60 }}>
-      {/* Top Bar */}
+    <ScrollView style={styles.container}>
       <View style={styles.header}>
-        <TouchableOpacity style={styles.backNavBtn} onPress={() => router.back()}>
-          <Ionicons name="arrow-back" size={20} color={Colors.textPrimary} />
-        </TouchableOpacity>
-        <View style={{ flex: 1 }}>
-          <Text style={styles.patientName}>{patient.name || "Patient Record"}</Text>
-          <Text style={styles.patientId}>ID: {patient.id} • Assigned Practitioner</Text>
-        </View>
+        <Text style={styles.patientName}>{patient.name || "Patient"}</Text>
+        <Text style={styles.patientId}>ID: {patient.id}</Text>
       </View>
 
-      {/* 50:50 HYBRID ML + GEMINI LLM DIAGNOSTIC CARD */}
-      <View style={styles.hybridCard}>
-        <View style={styles.hybridHeaderRow}>
-          <View style={styles.badgeRow}>
-            <Ionicons name="sparkles" size={16} color={Colors.primary} />
-            <Text style={styles.hybridOverline}>50:50 ML + LLM HYBRID DIAGNOSIS</Text>
-          </View>
-          {hybridResult && (
-            <View style={styles.confidencePill}>
-              <Text style={styles.confidenceText}>{hybridResult.confidencePercent}% Consensus Confidence</Text>
+      {/* ML Model Decision Support Card */}
+      <View style={[styles.mlCard, mlResult?.isCentralRedFlagTriggered && { backgroundColor: '#7F1D1D' }]}>
+        <View style={styles.mlHeaderRow}>
+          <Text style={styles.mlBadgeOverline}>CLINICAL DECISION SUPPORT • ONNX ML</Text>
+          {mlResult && (
+            <View style={[styles.confidencePill, mlResult.isCentralRedFlagTriggered && { backgroundColor: '#DC2626' }]}>
+              <Text style={styles.confidenceText}>{mlResult.confidencePercent}% Model Confidence</Text>
             </View>
           )}
         </View>
 
-        <Text style={styles.hybridDiagnosisTitle}>
-          {hybridResult?.finalHybridDiagnosis || "Consensus Diagnostic Analysis"}
+        <Text style={styles.mlDiagnosisTitle}>
+          {mlResult?.finalDiagnosis || patient.classification?.summaryTitle || "ML Analysis Pending"}
         </Text>
 
-        {/* 50:50 Contribution Gauge Bar */}
-        {hybridResult && (
-          <View style={styles.ensembleBarContainer}>
-            <View style={styles.ensembleLabelsRow}>
-              <Text style={styles.ensembleSideLabel}>
-                <Text style={{ fontWeight: "700", color: Colors.info }}>50% ML Model: </Text>
-                {hybridResult.mlContributionPercent}%
-              </Text>
-              <Text style={styles.ensembleSideLabel}>
-                <Text style={{ fontWeight: "700", color: Colors.primary }}>50% LLM Reasoner: </Text>
-                {hybridResult.llmContributionPercent}%
-              </Text>
-            </View>
-            <View style={styles.ensembleTrack}>
-              <View style={[styles.ensembleFillML, { width: "50%" }]} />
-              <View style={[styles.ensembleFillLLM, { width: "50%" }]} />
-            </View>
-            <Text style={styles.ensembleFootnote}>
-              Fused via 50:50 Ensemble Weighting (Statistical ONNX Classifier + Gemini Clinical Reasoner)
+        <Text style={styles.mlDescriptionText}>
+          {mlResult?.isCentralRedFlagTriggered
+            ? mlResult.task1.description
+            : (mlResult?.task2?.description || mlResult?.task1?.description || "Based on patient's inputted clinical features.")}
+        </Text>
+
+        {mlResult && (
+          <View style={styles.mlFeatureRow}>
+            <Text style={styles.mlTag}>Category: {mlResult.primaryCategory}</Text>
+            {mlResult.task2 && <Text style={styles.mlTag}>Top Pattern: {mlResult.task2.label}</Text>}
+          </View>
+        )}
+
+        {mlResult?.topDiagnoses && mlResult.topDiagnoses.length > 1 && (
+          <View style={{ marginTop: 12, paddingTop: 10, borderTopWidth: 1, borderTopColor: 'rgba(255,255,255,0.18)' }}>
+            <Text style={{ color: '#80CBC4', fontSize: 11, fontWeight: '700', marginBottom: 4 }}>
+              TOP DIFFERENTIAL PATTERNS:
             </Text>
-          </View>
-        )}
-
-        {/* Formatted Markdown Clinical Summary */}
-        <View style={styles.markdownWrapper}>
-          <Markdown style={markdownStyles}>
-            {hybridResult?.clinicalAssessment || "Statistical models and clinical presentation evaluated."}
-          </Markdown>
-        </View>
-
-        {/* Statistical ML Feature Badges */}
-        {hybridResult?.ml && (
-          <View style={styles.mlTagRow}>
-            <View style={styles.mlTag}>
-              <Text style={styles.mlTagText}>Category: {hybridResult.ml.primaryCategory}</Text>
-            </View>
-            {hybridResult.ml.task2 && (
-              <View style={[styles.mlTag, { backgroundColor: "#EFF6FF" }]}>
-                <Text style={[styles.mlTagText, { color: Colors.info }]}>ML Subtype: {hybridResult.ml.task2.label}</Text>
-              </View>
-            )}
-          </View>
-        )}
-
-        {/* Prescribed Vestibular Exercises */}
-        {hybridResult?.prescribedExercises && hybridResult.prescribedExercises.length > 0 && (
-          <View style={styles.exerciseSection}>
-            <Text style={styles.exerciseSectionTitle}>Prescribed Vestibular Rehabilitation Routine</Text>
-            {hybridResult.prescribedExercises.map((ex, idx) => (
-              <View key={idx} style={styles.exerciseCard}>
-                <Ionicons name={(ex.icon || "fitness-outline") as any} size={22} color={Colors.primary} style={{ marginRight: 12 }} />
-                <View style={{ flex: 1 }}>
-                  <Text style={styles.exerciseTitle}>{ex.title}</Text>
-                  <Text style={styles.exerciseDesc}>{ex.desc}</Text>
-                </View>
-              </View>
+            {mlResult.topDiagnoses.slice(0, 3).map((d, i) => (
+              <Text key={i} style={{ color: '#E0F2F1', fontSize: 12, marginBottom: 2 }}>
+                • {d.name.replace(/\s{2,}/g, ' ')} ({d.probability}%)
+              </Text>
             ))}
           </View>
         )}
 
-        {/* Red Flags & Care Plan */}
-        {hybridResult?.redFlags && (
-          <View style={styles.redFlagBox}>
-            <Ionicons name="warning-outline" size={18} color={Colors.warning} style={{ marginRight: 8 }} />
-            <View style={{ flex: 1 }}>
-              <Text style={styles.redFlagTitle}>Clinical Red Flags to Monitor</Text>
-              <Text style={styles.redFlagText}>
-                {hybridResult.redFlags.join(" • ")}
+        <Text style={{ marginTop: 10, fontSize: 11, color: '#B2DFDB', fontStyle: 'italic' }}>
+          {mlResult?.disclaimer || 'Decision Support Only — This tool is intended for clinician assistance and does not replace comprehensive medical judgment or neuro-otologic consultation.'}
+        </Text>
+      </View>
+
+      {/* Patient Logged Episodes Section (Synced) */}
+      {Array.isArray(patient.episodes) && patient.episodes.length > 0 && (
+        <View style={styles.section}>
+          <Text style={styles.sectionTitle}>Logged Vertigo Episodes ({patient.episodes.length})</Text>
+          {patient.episodes.map((ep: any, idx: number) => (
+            <View key={idx} style={styles.fieldRow}>
+              <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
+                <Text style={{ fontWeight: "700", color: "#D97706" }}>Severity: {ep.severity || 5}/10</Text>
+                <Text style={{ fontSize: 12, color: "#666" }}>{ep.timestamp ? new Date(ep.timestamp).toLocaleDateString() : 'Recent'}</Text>
+              </View>
+              <Text style={styles.fieldValue}>
+                Duration: {ep.duration || 'Unspecified'} | Notes: {ep.notes || 'No notes added'}
               </Text>
             </View>
-          </View>
-        )}
-
-        {/* Re-run AI Analysis Button */}
-        <TouchableOpacity
-          style={styles.refreshBtn}
-          onPress={handleRefreshHybridAI}
-          disabled={refreshingAI}
-        >
-          {refreshingAI ? (
-            <ActivityIndicator size="small" color={Colors.primary} />
-          ) : (
-            <>
-              <Ionicons name="refresh" size={16} color={Colors.primary} />
-              <Text style={styles.refreshBtnText}>Re-calculate 50:50 Ensemble Diagnosis</Text>
-            </>
-          )}
-        </TouchableOpacity>
-      </View>
-
-      {/* Real-Time Patient Activity Sync */}
-      <View style={styles.syncSection}>
-        <Text style={styles.syncSectionTitle}>Live Patient Activity (Real-Time Synced)</Text>
-
-        {/* Logged Episodes */}
-        <View style={styles.syncCard}>
-          <View style={styles.syncCardHeader}>
-            <Ionicons name="pulse" size={18} color="#D97706" />
-            <Text style={styles.syncCardTitle}>
-              Logged Vertigo Episodes ({Array.isArray(patient.episodes) ? patient.episodes.length : 0})
-            </Text>
-          </View>
-          {Array.isArray(patient.episodes) && patient.episodes.length > 0 ? (
-            patient.episodes.map((ep: any, idx: number) => (
-              <View key={idx} style={styles.episodeItem}>
-                <Text style={styles.episodeSeverity}>Severity: {ep.severity || 5}/10</Text>
-                <Text style={styles.episodeDetails}>Duration: {ep.duration || 'N/A'} • {ep.notes || 'No notes'}</Text>
-              </View>
-            ))
-          ) : (
-            <Text style={styles.emptySyncText}>No episodes logged yet by patient.</Text>
-          )}
+          ))}
         </View>
+      )}
 
-        {/* Recovery Progress */}
-        <View style={styles.syncCard}>
-          <View style={styles.syncCardHeader}>
-            <Ionicons name="checkmark-circle" size={18} color={Colors.primary} />
-            <Text style={styles.syncCardTitle}>Rehab Recovery Progress</Text>
+      {/* Patient Exercise Progress (Synced) */}
+      {Array.isArray(patient.completedExercises) && (
+        <View style={styles.section}>
+          <Text style={styles.sectionTitle}>Rehab Exercise Progress</Text>
+          <View style={styles.fieldRow}>
+            <Text style={styles.fieldLabel}>Exercises Completed:</Text>
+            <Text style={styles.fieldValue}>{patient.completedExercises.length}/3 Completed</Text>
           </View>
-          <Text style={styles.syncCardBody}>
-            {Array.isArray(patient.completedExercises) ? patient.completedExercises.length : 0}/3 Exercises Completed • {patient.recoveryProgress || 72}% Overall Recovery Score
-          </Text>
+          <View style={styles.fieldRow}>
+            <Text style={styles.fieldLabel}>Recovery Progress Score:</Text>
+            <Text style={styles.fieldValue}>{patient.recoveryProgress || 72}% Recovery</Text>
+          </View>
         </View>
-      </View>
+      )}
 
-      {/* Complete Patient Medical Data */}
+      {/* Patient Checkups Schedule (Synced) */}
+      {Array.isArray(patient.checkups) && patient.checkups.length > 0 && (
+        <View style={styles.section}>
+          <Text style={styles.sectionTitle}>Checkup Appointments</Text>
+          {patient.checkups.map((c: any, idx: number) => (
+            <View key={idx} style={styles.fieldRow}>
+              <Text style={styles.fieldLabel}>{c.date} • {c.time} ({c.status || 'Scheduled'})</Text>
+              <Text style={styles.fieldValue}>{c.type || 'Consultation'} with {c.practitioner || 'Practitioner'}</Text>
+            </View>
+          ))}
+        </View>
+      )}
+
       {fieldGroups.map((group, groupIndex) => {
+        // Check if group has any non-empty fields to display
         const hasContent = group.fields.some(
           field => patient[field] !== undefined &&
-                   patient[field] !== null &&
-                   patient[field] !== "" &&
-                   !(Array.isArray(patient[field]) && patient[field].length === 0)
+            patient[field] !== null &&
+            patient[field] !== '' &&
+            !excludeFields.includes(field)
         );
 
         if (!hasContent) return null;
@@ -356,381 +287,191 @@ const PatientDetail = () => {
         return (
           <View key={groupIndex} style={styles.section}>
             <Text style={styles.sectionTitle}>{group.title}</Text>
-            {group.fields.map((field) => {
-              const value = patient[field];
-              if (value === undefined || value === null || value === "" || (Array.isArray(value) && value.length === 0)) {
-                return null;
-              }
+
+            {group.fields.map((field, fieldIndex) => {
+              // Skip if field is empty or in exclude list
+              if (
+                patient[field] === undefined ||
+                patient[field] === null ||
+                patient[field] === '' ||
+                excludeFields.includes(field)
+              ) return null;
 
               return (
-                <View key={field} style={styles.fieldRow}>
-                  <Text style={styles.fieldLabel}>{getFieldLabel(field)}</Text>
-                  <Text style={styles.fieldValue}>{formatField(field, value)}</Text>
+                <View key={fieldIndex} style={styles.fieldRow}>
+                  <Text style={styles.fieldLabel}>{getFieldLabel(field)}:</Text>
+                  <Text style={styles.fieldValue}>{formatField(field, patient[field])}</Text>
                 </View>
               );
             })}
           </View>
         );
       })}
+
+      <View style={styles.buttonContainer}>
+        <TouchableOpacity
+          style={styles.button}
+          onPress={() => router.back()}
+        >
+          <Text style={styles.buttonText}>Back</Text>
+        </TouchableOpacity>
+      </View>
     </ScrollView>
   );
-};
-
-const markdownStyles = {
-  body: {
-    color: "#334155",
-    fontSize: 14,
-    lineHeight: 22,
-  },
-  heading1: {
-    color: "#0F172A",
-    fontSize: 18,
-    fontWeight: "800" as const,
-    marginTop: 10,
-    marginBottom: 6,
-  },
-  heading2: {
-    color: "#0F172A",
-    fontSize: 16,
-    fontWeight: "700" as const,
-    marginTop: 8,
-    marginBottom: 4,
-  },
-  heading3: {
-    color: "#0F172A",
-    fontSize: 15,
-    fontWeight: "700" as const,
-    marginTop: 6,
-    marginBottom: 4,
-  },
-  strong: {
-    color: "#0F172A",
-    fontWeight: "700" as const,
-  },
-  list_item: {
-    marginVertical: 2,
-  },
-  bullet_list: {
-    marginVertical: 4,
-  },
 };
 
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: "#F8FAFC",
-    paddingHorizontal: 16,
-  },
-  header: {
-    flexDirection: "row",
-    alignItems: "center",
-    paddingTop: 50,
-    paddingBottom: 16,
-    gap: 12,
-  },
-  backNavBtn: {
-    width: 40,
-    height: 40,
-    borderRadius: 20,
-    backgroundColor: Colors.white,
-    alignItems: "center",
-    justifyContent: "center",
-    ...Shadows.sm,
-  },
-  patientName: {
-    fontSize: 22,
-    fontWeight: "800",
-    color: Colors.textPrimary,
-  },
-  patientId: {
-    fontSize: 13,
-    color: Colors.textMuted,
-    marginTop: 2,
-  },
-  hybridCard: {
-    backgroundColor: Colors.white,
-    borderRadius: BorderRadius.xl,
-    padding: Spacing.xl,
-    marginBottom: Spacing.xl,
-    borderWidth: 1.5,
-    borderColor: "#E2E8F0",
-    ...Shadows.md,
-  },
-  hybridHeaderRow: {
-    flexDirection: "row",
-    justifyContent: "space-between",
-    alignItems: "center",
-    marginBottom: 8,
-  },
-  badgeRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-  },
-  hybridOverline: {
-    fontSize: 11,
-    fontWeight: "800",
-    color: Colors.primary,
-    letterSpacing: 0.8,
-  },
-  confidencePill: {
-    backgroundColor: "#ECFDF5",
-    paddingHorizontal: 10,
-    paddingVertical: 4,
-    borderRadius: BorderRadius.pill,
-    borderWidth: 1,
-    borderColor: "#A7F3D0",
-  },
-  confidenceText: {
-    fontSize: 11,
-    fontWeight: "700",
-    color: Colors.primaryDark,
-  },
-  hybridDiagnosisTitle: {
-    fontSize: 20,
-    fontWeight: "800",
-    color: Colors.textPrimary,
-    marginBottom: 10,
-  },
-  ensembleBarContainer: {
-    backgroundColor: "#F8FAFC",
-    padding: 12,
-    borderRadius: BorderRadius.md,
-    borderWidth: 1,
-    borderColor: "#E2E8F0",
-    marginBottom: 14,
-  },
-  ensembleLabelsRow: {
-    flexDirection: "row",
-    justifyContent: "space-between",
-    marginBottom: 6,
-  },
-  ensembleSideLabel: {
-    fontSize: 12,
-    color: Colors.textSecondary,
-  },
-  ensembleTrack: {
-    height: 8,
-    borderRadius: 4,
-    flexDirection: "row",
-    overflow: "hidden",
-    backgroundColor: "#E2E8F0",
-    marginBottom: 6,
-  },
-  ensembleFillML: {
-    backgroundColor: Colors.info,
-    height: "100%",
-  },
-  ensembleFillLLM: {
-    backgroundColor: Colors.primary,
-    height: "100%",
-  },
-  ensembleFootnote: {
-    fontSize: 11,
-    color: Colors.textMuted,
-    textAlign: "center",
-  },
-  markdownWrapper: {
-    marginVertical: 8,
-  },
-  mlTagRow: {
-    flexDirection: "row",
-    flexWrap: "wrap",
-    gap: 8,
-    marginBottom: 16,
-  },
-  mlTag: {
-    backgroundColor: "#F1F5F9",
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: BorderRadius.sm,
-  },
-  mlTagText: {
-    fontSize: 12,
-    fontWeight: "600",
-    color: Colors.textPrimary,
-  },
-  exerciseSection: {
-    marginTop: 8,
-    marginBottom: 14,
-  },
-  exerciseSectionTitle: {
-    fontSize: 14,
-    fontWeight: "700",
-    color: Colors.textPrimary,
-    marginBottom: 8,
-  },
-  exerciseCard: {
-    flexDirection: "row",
-    alignItems: "center",
-    backgroundColor: "#F8FAFC",
-    padding: 12,
-    borderRadius: BorderRadius.md,
-    marginBottom: 8,
-    borderWidth: 1,
-    borderColor: "#E2E8F0",
-  },
-  exerciseTitle: {
-    fontSize: 13,
-    fontWeight: "700",
-    color: Colors.textPrimary,
-  },
-  exerciseDesc: {
-    fontSize: 12,
-    color: Colors.textMuted,
-    marginTop: 2,
-  },
-  redFlagBox: {
-    flexDirection: "row",
-    alignItems: "flex-start",
-    backgroundColor: "#FEF2F2",
-    padding: 12,
-    borderRadius: BorderRadius.md,
-    borderWidth: 1,
-    borderColor: "#FECACA",
-    marginBottom: 14,
-  },
-  redFlagTitle: {
-    fontSize: 12,
-    fontWeight: "700",
-    color: Colors.danger,
-    marginBottom: 2,
-  },
-  redFlagText: {
-    fontSize: 12,
-    color: "#991B1B",
-    lineHeight: 16,
-  },
-  refreshBtn: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "center",
-    paddingVertical: 10,
-    borderRadius: BorderRadius.md,
-    backgroundColor: "#F0FDF4",
-    borderWidth: 1,
-    borderColor: "#BBF7D0",
-    gap: 6,
-  },
-  refreshBtnText: {
-    fontSize: 13,
-    fontWeight: "700",
-    color: Colors.primary,
-  },
-  syncSection: {
-    marginBottom: Spacing.xl,
-  },
-  syncSectionTitle: {
-    fontSize: 15,
-    fontWeight: "700",
-    color: Colors.textPrimary,
-    marginBottom: 10,
-  },
-  syncCard: {
-    backgroundColor: Colors.white,
-    borderRadius: BorderRadius.lg,
-    padding: Spacing.lg,
-    marginBottom: 10,
-    ...Shadows.sm,
-  },
-  syncCardHeader: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-    marginBottom: 6,
-  },
-  syncCardTitle: {
-    fontSize: 14,
-    fontWeight: "700",
-    color: Colors.textPrimary,
-  },
-  syncCardBody: {
-    fontSize: 13,
-    color: Colors.textSecondary,
-  },
-  episodeItem: {
-    backgroundColor: "#FFFBEB",
-    padding: 8,
-    borderRadius: BorderRadius.sm,
-    marginTop: 6,
-  },
-  episodeSeverity: {
-    fontSize: 12,
-    fontWeight: "700",
-    color: "#D97706",
-  },
-  episodeDetails: {
-    fontSize: 12,
-    color: Colors.textSecondary,
-    marginTop: 2,
-  },
-  emptySyncText: {
-    fontSize: 12,
-    color: Colors.textMuted,
-    fontStyle: "italic",
-  },
-  section: {
-    backgroundColor: Colors.white,
-    borderRadius: BorderRadius.lg,
-    padding: Spacing.lg,
-    marginBottom: Spacing.md,
-    ...Shadows.sm,
-  },
-  sectionTitle: {
-    fontSize: 15,
-    fontWeight: "700",
-    color: Colors.textPrimary,
-    marginBottom: 12,
-    borderBottomWidth: 1,
-    borderBottomColor: "#F1F5F9",
-    paddingBottom: 6,
-  },
-  fieldRow: {
-    marginBottom: 10,
-  },
-  fieldLabel: {
-    fontSize: 12,
-    color: Colors.textMuted,
-    marginBottom: 2,
-    fontWeight: "600",
-  },
-  fieldValue: {
-    fontSize: 14,
-    color: Colors.textPrimary,
-    fontWeight: "500",
+    backgroundColor: "#F5F7F9",
   },
   loadingContainer: {
     flex: 1,
     justifyContent: "center",
     alignItems: "center",
-    backgroundColor: "#F8FAFC",
+    backgroundColor: "#F5F7F9",
   },
   loadingText: {
-    marginTop: 12,
-    fontSize: 14,
-    color: Colors.textMuted,
+    marginTop: 10,
+    fontSize: 16,
+    color: "#666",
   },
   errorContainer: {
     flex: 1,
     justifyContent: "center",
     alignItems: "center",
     padding: 20,
-    backgroundColor: "#F8FAFC",
   },
   errorText: {
+    fontSize: 18,
+    color: "#D32F2F",
+    marginBottom: 20,
+  },
+  header: {
+    backgroundColor: "#429D7E",
+    padding: 20,
+    paddingTop: 60,
+  },
+  patientName: {
+    fontSize: 24,
+    fontWeight: "bold",
+    color: "white",
+  },
+  patientId: {
     fontSize: 16,
-    color: Colors.danger,
-    marginBottom: 16,
+    color: "rgba(255,255,255,0.8)",
+    marginTop: 5,
   },
-  backButton: {
-    backgroundColor: Colors.primary,
-    paddingHorizontal: 20,
-    paddingVertical: 10,
-    borderRadius: BorderRadius.md,
+  section: {
+    backgroundColor: "white",
+    margin: 10,
+    borderRadius: 8,
+    padding: 15,
+    shadowColor: "#000",
+    shadowOffset: { width: 0, height: 1 },
+    shadowOpacity: 0.1,
+    shadowRadius: 4,
+    elevation: 2,
   },
-  backButtonText: {
-    color: Colors.white,
+  sectionTitle: {
+    fontSize: 18,
+    fontWeight: "600",
+    color: "#429D7E",
+    marginBottom: 15,
+    borderBottomWidth: 1,
+    borderBottomColor: "#EEEEEE",
+    paddingBottom: 8,
+  },
+  fieldRow: {
+    marginBottom: 12,
+  },
+  fieldLabel: {
+    fontSize: 15,
+    fontWeight: "500",
+    color: "#333333",
+    marginBottom: 4,
+  },
+  fieldValue: {
+    fontSize: 16,
+    color: "#555555",
+    backgroundColor: "#F9F9F9",
+    padding: 8,
+    borderRadius: 4,
+  },
+  buttonContainer: {
+    padding: 20,
+    marginBottom: 20,
+  },
+  button: {
+    backgroundColor: "#429D7E",
+    padding: 15,
+    borderRadius: 8,
+    alignItems: "center",
+  },
+  buttonText: {
+    color: "white",
+    fontSize: 16,
+    fontWeight: "600",
+  },
+  mlCard: {
+    backgroundColor: "#004D40",
+    margin: 10,
+    borderRadius: 12,
+    padding: 16,
+    shadowColor: "#000",
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.15,
+    shadowRadius: 6,
+    elevation: 3,
+  },
+  mlHeaderRow: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+    marginBottom: 8,
+  },
+  mlBadgeOverline: {
+    fontSize: 11,
     fontWeight: "700",
+    color: "#80CBC4",
+    letterSpacing: 0.5,
+  },
+  confidencePill: {
+    backgroundColor: "#00796B",
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 12,
+  },
+  confidenceText: {
+    color: "#E0F2F1",
+    fontSize: 12,
+    fontWeight: "700",
+  },
+  mlDiagnosisTitle: {
+    fontSize: 20,
+    fontWeight: "800",
+    color: "#FFFFFF",
+    marginBottom: 6,
+  },
+  mlDescriptionText: {
+    fontSize: 14,
+    color: "#B2DFDB",
+    lineHeight: 20,
+    marginBottom: 12,
+  },
+  mlFeatureRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 8,
+  },
+  mlTag: {
+    backgroundColor: "rgba(255, 255, 255, 0.15)",
+    color: "#FFFFFF",
+    fontSize: 12,
+    fontWeight: "600",
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 6,
   },
 });
 

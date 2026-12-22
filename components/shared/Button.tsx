@@ -6,6 +6,7 @@ import {
   GestureResponderEvent,
   ActivityIndicator,
   View,
+  Platform,
 } from "react-native";
 import { Colors, Shadows, BorderRadius, Typography } from "../../constants/theme";
 
@@ -91,13 +92,17 @@ const styles = StyleSheet.create({
     backgroundColor: "transparent",
     borderWidth: 1.5,
     borderColor: Colors.primary,
-    elevation: 0,
-    shadowOpacity: 0,
+    ...Platform.select({
+      web: { boxShadow: "none" },
+      default: { elevation: 0, shadowOpacity: 0 },
+    }),
   },
   ghost: {
     backgroundColor: Colors.primaryGlow,
-    elevation: 0,
-    shadowOpacity: 0,
+    ...Platform.select({
+      web: { boxShadow: "none" },
+      default: { elevation: 0, shadowOpacity: 0 },
+    }),
   },
   // Sizes
   size_sm: {

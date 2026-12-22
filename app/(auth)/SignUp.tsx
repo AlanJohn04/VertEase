@@ -1,31 +1,58 @@
-import React, { useState } from "react";
+import React, { useState, useCallback, useEffect } from "react";
 import {
   StyleSheet, Text, View, TextInput, Pressable, Image,
   TouchableOpacity, Alert, StatusBar, ActivityIndicator,
   ScrollView, KeyboardAvoidingView, Platform,
 } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
-import { useRouter, useLocalSearchParams } from "expo-router";
+import { useRouter, useLocalSearchParams, useFocusEffect } from "expo-router";
 import * as ImagePicker from "expo-image-picker";
+import AsyncStorage from "@react-native-async-storage/async-storage";
+import { Checkbox } from "react-native-paper";
 import Button from "../../components/shared/Button";
 import { useAuth, UserRole } from "../../api/AuthContext";
 import { uploadImageToFirebase } from "../../utils/imageUpload";
 import { getAuthInstance } from "../../api/firebaseConfig";
+import { API_BASE_URL } from "../../api/config";
 import { Colors, Shadows, BorderRadius, Typography, Spacing } from "../../constants/theme";
 
 export default function SignUp() {
   const router = useRouter();
-  const params = useLocalSearchParams();
-  const userRole = (params.role as UserRole) || "patient";
+  const params = useLocalSearchParams<{ role?: string }>();
+  const [userRole, setUserRole] = useState<UserRole>(
+    params?.role === "patient" ? "patient" : "practitioner"
+  );
   const [fullName, setFullName] = useState("");
   const [email, setEmail] = useState("");
+  const [phoneNumber, setPhoneNumber] = useState("");
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
+  const [specialty, setSpecialty] = useState("");
   const [profileImage, setProfileImage] = useState<string | null>(null);
   const [imageFile, setImageFile] = useState<ImagePicker.ImagePickerAsset | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState("");
   const [showPassword, setShowPassword] = useState(false);
+  const [agreedToTerms, setAgreedToTerms] = useState(false);
+
+  useFocusEffect(
+    useCallback(() => {
+      AsyncStorage.getItem("termsAccepted").then((val) => {
+        if (val === "true") {
+          setAgreedToTerms(true);
+        }
+      });
+    }, [])
+  );
+
+  const handleToggleTerms = async () => {
+    const nextVal = !agreedToTerms;
+    setAgreedToTerms(nextVal);
+    await AsyncStorage.setItem("termsAccepted", nextVal ? "true" : "false");
+    if (nextVal) {
+      await AsyncStorage.setItem("disclaimerAccepted", "true");
+    }
+  };
 
   const { signUp, updateUserProfile } = useAuth();
 
@@ -33,10 +60,14 @@ export default function SignUp() {
     if (!fullName.trim()) { setError("Please enter your full name"); return false; }
     if (!email.trim()) { setError("Please enter your email address"); return false; }
     const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-    if (!emailRegex.test(email)) { setError("Please enter a valid email address"); return false; }
+    if (!emailRegex.test(email.trim())) { setError("Please enter a valid email address"); return false; }
+    if (!phoneNumber.trim()) { setError("Please enter your phone number"); return false; }
+    const rawDigits = phoneNumber.replace(/\D/g, "");
+    if (rawDigits.length < 10) { setError("Please enter a valid phone number (at least 10 digits)"); return false; }
     if (!password) { setError("Please enter a password"); return false; }
     if (password.length < 6) { setError("Password must be at least 6 characters"); return false; }
     if (password !== confirmPassword) { setError("Passwords do not match"); return false; }
+    if (!agreedToTerms) { setError("Please accept the terms and conditions"); return false; }
     setError("");
     return true;
   };
@@ -44,8 +75,9 @@ export default function SignUp() {
   const handleSignUp = async () => {
     if (!validateForm()) return;
     setIsLoading(true);
+    setError("");
     try {
-      const userCredential = await signUp(email, password, fullName, userRole, "");
+      await signUp(email.trim().toLowerCase(), password, fullName, userRole, "", phoneNumber.trim());
       let imageUrl = "";
       const auth = getAuthInstance();
       const currentUser = auth.currentUser;
@@ -60,7 +92,7 @@ export default function SignUp() {
         },
       ]);
     } catch (error: any) {
-      setError(error.message);
+      setError(error.message || "Failed to create account");
     } finally {
       setIsLoading(false);
     }
@@ -90,20 +122,70 @@ export default function SignUp() {
       <StatusBar translucent={false} backgroundColor={Colors.background} barStyle="dark-content" />
       <ScrollView contentContainerStyle={styles.container} showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
         {/* Back */}
-        <TouchableOpacity style={styles.backBtn} onPress={() => router.back()}>
+        <TouchableOpacity
+          style={styles.backBtn}
+          onPress={() => {
+            if (router.canGoBack()) router.back();
+            else router.replace("/login");
+          }}
+        >
           <Ionicons name="chevron-back" size={22} color={Colors.textPrimary} />
         </TouchableOpacity>
 
         {/* Header */}
         <View style={styles.header}>
-          <Text style={styles.title}>Create Account</Text>
-          <Text style={styles.subtitle}>
-            Register as a {isPatient ? "Patient" : "Healthcare Provider"}
-          </Text>
-          <View style={[styles.roleBadge, isPatient ? styles.patientBadge : styles.practitionerBadge]}>
-            <Ionicons name={isPatient ? "heart" : "medkit"} size={12} color={Colors.white} />
-            <Text style={styles.roleBadgeText}>{isPatient ? "PATIENT" : "PRACTITIONER"}</Text>
-          </View>
+          <Text style={styles.title}>SIGN UP</Text>
+        </View>
+
+        {/* Role Selection */}
+        <View style={styles.roleSelectorBox}>
+          <TouchableOpacity
+            style={[
+              styles.roleSelectorTab,
+              userRole === "practitioner" && styles.roleSelectorTabActive,
+            ]}
+            onPress={() => setUserRole("practitioner")}
+            activeOpacity={0.8}
+          >
+            <Ionicons
+              name="medkit"
+              size={18}
+              color={userRole === "practitioner" ? Colors.white : Colors.primary}
+              style={{ marginRight: 6 }}
+            />
+            <Text
+              style={[
+                styles.roleSelectorTabText,
+                userRole === "practitioner" && styles.roleSelectorTabTextActive,
+              ]}
+            >
+              Medical Practitioner
+            </Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={[
+              styles.roleSelectorTab,
+              userRole === "patient" && styles.roleSelectorTabActive,
+            ]}
+            onPress={() => setUserRole("patient")}
+            activeOpacity={0.8}
+          >
+            <Ionicons
+              name="heart"
+              size={18}
+              color={userRole === "patient" ? Colors.white : Colors.info}
+              style={{ marginRight: 6 }}
+            />
+            <Text
+              style={[
+                styles.roleSelectorTabText,
+                userRole === "patient" && styles.roleSelectorTabTextActive,
+              ]}
+            >
+              Patient
+            </Text>
+          </TouchableOpacity>
         </View>
 
         {/* Avatar Picker */}
@@ -131,30 +213,60 @@ export default function SignUp() {
 
         {/* Form */}
         <View style={styles.form}>
-          {[
-            { label: "Full Name", icon: "person-outline", value: fullName, setter: setFullName, placeholder: "Dr. John Doe", kb: "default" as const },
-            { label: "Email", icon: "mail-outline", value: email, setter: setEmail, placeholder: "your@email.com", kb: "email-address" as const },
-          ].map((field, i) => (
-            <View key={i} style={styles.inputGroup}>
-              <Text style={styles.label}>{field.label}</Text>
-              <View style={styles.inputWrap}>
-                <Ionicons name={field.icon as any} size={18} color={Colors.textMuted} style={styles.inputIcon} />
-                <TextInput
-                  style={styles.input}
-                  placeholder={field.placeholder}
-                  placeholderTextColor={Colors.textMuted}
-                  value={field.value}
-                  onChangeText={field.setter}
-                  keyboardType={field.kb}
-                  autoCapitalize={field.kb === "email-address" ? "none" : "words"}
-                  editable={!isLoading}
-                />
-              </View>
+          {/* Username */}
+          <View style={styles.inputGroup}>
+            <Text style={styles.label}>Enter username</Text>
+            <View style={styles.inputWrap}>
+              <Ionicons name="person-outline" size={18} color={Colors.textMuted} style={styles.inputIcon} />
+              <TextInput
+                style={styles.input}
+                placeholder="Username"
+                placeholderTextColor={Colors.textMuted}
+                value={fullName}
+                onChangeText={setFullName}
+                editable={!isLoading}
+              />
             </View>
-          ))}
+          </View>
+
+          {/* Email */}
+          <View style={styles.inputGroup}>
+            <Text style={styles.label}>Enter your email</Text>
+            <View style={styles.inputWrap}>
+              <Ionicons name="mail-outline" size={18} color={Colors.textMuted} style={styles.inputIcon} />
+              <TextInput
+                style={styles.input}
+                placeholder="your@email.com"
+                placeholderTextColor={Colors.textMuted}
+                value={email}
+                onChangeText={setEmail}
+                keyboardType="email-address"
+                autoCapitalize="none"
+                editable={!isLoading}
+              />
+            </View>
+          </View>
+
+          {/* Phone Number */}
+          <View style={styles.inputGroup}>
+            <Text style={styles.label}>Enter phone number</Text>
+            <View style={styles.inputWrap}>
+              <Ionicons name="call-outline" size={18} color={Colors.textMuted} style={styles.inputIcon} />
+              <TextInput
+                style={styles.input}
+                placeholder="e.g. 9151112233 or +91..."
+                placeholderTextColor={Colors.textMuted}
+                value={phoneNumber}
+                onChangeText={setPhoneNumber}
+                keyboardType="phone-pad"
+                maxLength={16}
+                editable={!isLoading}
+              />
+            </View>
+          </View>
 
           {[
-            { label: "Password", value: password, setter: setPassword, placeholder: "Min 6 characters" },
+            { label: "Create password", value: password, setter: setPassword, placeholder: "Min 6 characters" },
             { label: "Confirm Password", value: confirmPassword, setter: setConfirmPassword, placeholder: "Re-enter password" },
           ].map((field, i) => (
             <View key={i} style={styles.inputGroup}>
@@ -173,14 +285,46 @@ export default function SignUp() {
               </View>
             </View>
           ))}
+
+          {!isPatient && (
+            <View style={styles.inputGroup}>
+              <Text style={[styles.label, { marginBottom: Spacing.sm }]}>If you are a Medical Practitioner</Text>
+              <Text style={styles.label}>Please enter your specialty</Text>
+              <View style={styles.inputWrap}>
+                <Ionicons name="medkit-outline" size={18} color={Colors.textMuted} style={styles.inputIcon} />
+                <TextInput
+                  style={styles.input}
+                  placeholder="e.g. Neurologist"
+                  placeholderTextColor={Colors.textMuted}
+                  value={specialty}
+                  onChangeText={setSpecialty}
+                  editable={!isLoading}
+                />
+              </View>
+            </View>
+          )}
         </View>
 
-        {/* Footer */}
-        <Pressable onPress={() => router.push("/(auth)/SignIn")} disabled={isLoading}>
-          <Text style={styles.footerText}>
-            Already have an account? <Text style={styles.footerLink}>Sign In</Text>
-          </Text>
-        </Pressable>
+        {/* Terms Checkbox */}
+        <View style={styles.checkboxContainer}>
+          <Checkbox
+            status={agreedToTerms ? "checked" : "unchecked"}
+            onPress={handleToggleTerms}
+            color="#15803d"
+          />
+          <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", flex: 1, marginLeft: 8 }}>
+            <TouchableOpacity onPress={handleToggleTerms} activeOpacity={0.7}>
+              <Text style={styles.termsText}>Please accept the </Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              onPress={() => router.push("/Terms")}
+              activeOpacity={0.7}
+              hitSlop={{ top: 8, bottom: 8, left: 6, right: 8 }}
+            >
+              <Text style={styles.termsLink}>terms and conditions</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
 
         {/* CTA */}
         {isLoading ? (
@@ -190,9 +334,20 @@ export default function SignUp() {
           </View>
         ) : (
           <View style={styles.buttonWrap}>
-            <Button text="Create Account" onPress={handleSignUp} disabled={isLoading} />
+            <Button text="Submit information" onPress={handleSignUp} disabled={isLoading} />
           </View>
         )}
+
+        {/* Footer */}
+        <Pressable
+          onPress={() => router.push("/login")}
+          disabled={isLoading}
+          style={{ marginTop: 8, marginBottom: 30, alignItems: "center" }}
+        >
+          <Text style={styles.footerText}>
+            Already have an account? <Text style={styles.footerLink}>Sign In</Text>
+          </Text>
+        </Pressable>
       </ScrollView>
     </KeyboardAvoidingView>
   );
@@ -257,4 +412,50 @@ const styles = StyleSheet.create({
   loadingWrap: { alignItems: "center", marginVertical: Spacing.xxl },
   loadingLabel: { ...Typography.callout, color: Colors.textMuted, marginTop: Spacing.sm },
   buttonWrap: { paddingBottom: 40 },
+  roleSelectorBox: {
+    flexDirection: "row",
+    backgroundColor: "#F1F5F9",
+    borderRadius: BorderRadius.md,
+    padding: 4,
+    marginBottom: Spacing.xxl,
+    marginHorizontal: Spacing.sm,
+  },
+  roleSelectorTab: {
+    flex: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    paddingVertical: 12,
+    borderRadius: BorderRadius.sm,
+  },
+  roleSelectorTabActive: {
+    backgroundColor: Colors.primary,
+  },
+  roleSelectorTabText: {
+    fontSize: 14,
+    fontWeight: "600",
+    color: Colors.textSecondary,
+  },
+  roleSelectorTabTextActive: {
+    color: Colors.white,
+    fontWeight: "700",
+  },
+  checkboxContainer: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    marginBottom: Spacing.lg,
+    paddingHorizontal: Spacing.xs,
+  },
+  termsText: {
+    ...Typography.callout,
+    color: "#1F2937",
+    marginLeft: Spacing.sm,
+  },
+  termsLink: {
+    color: "#15803d",
+    fontWeight: "700",
+    fontStyle: "italic",
+    textDecorationLine: "underline",
+  },
 });

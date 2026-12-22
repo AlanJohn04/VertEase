@@ -5,6 +5,9 @@ import { users, patients, conversations } from '../db/schema';
 import { eq } from 'drizzle-orm';
 import * as ort from 'onnxruntime-node';
 import path from 'path';
+import { canRequestOtp, generateAndStoreOtp, sendOtpEmail, verifyStoredOtp } from './email';
+import { canRequestSmsOtp, generateAndStoreSmsOtp, sendSmsOtp, verifyStoredSmsOtp, normalizePhoneNumber } from './sms';
+import { encodeFeaturesForModel } from '../utils/mlSchemaMapper';
 
 const app = express();
 const PORT = parseInt(process.env.PORT || '3000', 10);
@@ -28,61 +31,214 @@ app.get('/', (req, res) => {
 
 app.get('/favicon.ico', (req, res) => res.status(204).end());
 
+// --- AUTH & EMAIL / SMS OTP ---
+
+// Send OTP to phone via SMS
+app.post('/api/auth/send-sms-otp', async (req, res) => {
+    try {
+        const phone = req.body.phoneNumber || req.body.phone;
+        if (!phone || typeof phone !== 'string') {
+            return res.status(400).json({ error: 'Valid phone number is required' });
+        }
+
+        const digits = phone.replace(/\D/g, '');
+        if (digits.length < 10) {
+            return res.status(400).json({ error: 'Phone number must have at least 10 digits' });
+        }
+
+        const normalized = normalizePhoneNumber(phone);
+        const { allowed, waitSeconds } = canRequestSmsOtp(normalized);
+        if (!allowed) {
+            return res.status(429).json({
+                error: `Please wait ${waitSeconds}s before requesting a new SMS OTP`,
+                waitSeconds,
+            });
+        }
+
+        const otp = generateAndStoreSmsOtp(normalized);
+        const result = await sendSmsOtp(normalized, otp);
+
+        res.json(result);
+    } catch (error: any) {
+        console.error('Error sending SMS OTP:', error);
+        res.status(500).json({ error: 'Failed to send SMS OTP', message: error?.message || String(error) });
+    }
+});
+
+// Verify SMS OTP
+app.post('/api/auth/verify-sms-otp', async (req, res) => {
+    try {
+        const phone = req.body.phoneNumber || req.body.phone;
+        const { otp } = req.body;
+        if (!phone || !otp) {
+            return res.status(400).json({ error: 'Phone number and OTP are required' });
+        }
+
+        const normalized = normalizePhoneNumber(phone);
+        const verification = verifyStoredSmsOtp(normalized, otp);
+        if (!verification.valid) {
+            return res.status(400).json({ error: verification.message });
+        }
+
+        res.json({ success: true, message: verification.message, verified: true });
+    } catch (error: any) {
+        console.error('Error verifying SMS OTP:', error);
+        res.status(500).json({ error: 'Failed to verify SMS OTP', message: error?.message || String(error) });
+    }
+});
+
+// Send OTP (supports both email and phone)
+app.post('/api/auth/send-otp', async (req, res) => {
+    try {
+        const { email, phone, phoneNumber } = req.body;
+        const targetPhone = phone || phoneNumber;
+
+        if (targetPhone) {
+            const digits = String(targetPhone).replace(/\D/g, '');
+            if (digits.length < 10) {
+                return res.status(400).json({ error: 'Phone number must have at least 10 digits' });
+            }
+            const normalized = normalizePhoneNumber(targetPhone);
+            const { allowed, waitSeconds } = canRequestSmsOtp(normalized);
+            if (!allowed) {
+                return res.status(429).json({
+                    error: `Please wait ${waitSeconds}s before requesting a new OTP`,
+                    waitSeconds,
+                });
+            }
+            const otp = generateAndStoreSmsOtp(normalized);
+            const result = await sendSmsOtp(normalized, otp);
+            return res.json(result);
+        }
+
+        if (!email || typeof email !== 'string') {
+            return res.status(400).json({ error: 'Valid email address or phone number is required' });
+        }
+
+        const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+        if (!emailRegex.test(email.trim())) {
+            return res.status(400).json({ error: 'Invalid email format' });
+        }
+
+        const { allowed, waitSeconds } = canRequestOtp(email);
+        if (!allowed) {
+            return res.status(429).json({
+                error: `Please wait ${waitSeconds}s before requesting a new OTP`,
+                waitSeconds,
+            });
+        }
+
+        const otp = generateAndStoreOtp(email);
+        const result = await sendOtpEmail(email, otp);
+
+        res.json(result);
+    } catch (error: any) {
+        console.error('Error sending OTP:', error);
+        res.status(500).json({ error: 'Failed to send OTP', message: error?.message || String(error) });
+    }
+});
+
+// Verify OTP (supports both email and phone)
+app.post('/api/auth/verify-otp', async (req, res) => {
+    try {
+        const { email, phone, phoneNumber, otp } = req.body;
+        const targetPhone = phone || phoneNumber;
+
+        if (!otp) {
+            return res.status(400).json({ error: 'OTP code is required' });
+        }
+
+        if (targetPhone) {
+            const normalized = normalizePhoneNumber(targetPhone);
+            const verification = verifyStoredSmsOtp(normalized, otp);
+            if (!verification.valid) {
+                return res.status(400).json({ error: verification.message });
+            }
+            return res.json({ success: true, message: verification.message, verified: true });
+        }
+
+        if (!email) {
+            return res.status(400).json({ error: 'Email or phone number is required' });
+        }
+
+        const verification = verifyStoredOtp(email, otp);
+        if (!verification.valid) {
+            return res.status(400).json({ error: verification.message });
+        }
+
+        res.json({ success: true, message: verification.message, verified: true });
+    } catch (error: any) {
+        console.error('Error verifying OTP:', error);
+        res.status(500).json({ error: 'Failed to verify OTP', message: error?.message || String(error) });
+    }
+});
+
 // --- USERS ---
 
-// Sync/Create User (Call this after signup / role selection)
+// Sync/Create User (Call this after Firebase Auth signup or login)
 app.post('/api/users', async (req, res) => {
     try {
         const { uid, email, displayName, role, photoURL } = req.body;
-        const allUsers = await db.select().from(users);
+        const normalizedEmail = email ? email.trim().toLowerCase() : '';
 
-        const existing = allUsers.find(u => 
-            (uid && u.uid === uid) || 
-            (email && u.email && u.email.toLowerCase() === String(email).toLowerCase())
-        );
+        // Check if user already exists by uid OR email
+        const existingByUid = await db.select().from(users).where(eq(users.uid, uid));
+        const existingByEmail = !existingByUid.length && normalizedEmail
+            ? await db.select().from(users).where(eq(users.email, normalizedEmail))
+            : [];
 
-        if (existing) {
+        const existing = existingByUid.length > 0 ? existingByUid : existingByEmail;
+
+        if (existing.length > 0) {
+            const targetUid = existing[0].uid;
+            const finalRole = role || existing[0].role || 'practitioner';
             const [updated] = await db.update(users)
-                .set({ 
-                    email: email || existing.email, 
-                    displayName: displayName || existing.displayName, 
-                    role: role || existing.role, 
-                    photoURL: photoURL !== undefined ? photoURL : existing.photoURL, 
-                    updatedAt: new Date() 
+                .set({
+                    email: normalizedEmail || existing[0].email,
+                    displayName: displayName || existing[0].displayName,
+                    role: finalRole,
+                    photoURL: photoURL !== undefined ? photoURL : existing[0].photoURL,
+                    updatedAt: new Date()
                 })
-                .where(eq(users.uid, existing.uid))
+                .where(eq(users.uid, targetUid))
                 .returning();
             return res.json(updated);
         } else {
-            const finalUid = uid || (email ? `user-${String(email).replace(/[^a-z0-9]/g, '')}` : `user-${Date.now()}`);
             const [inserted] = await db.insert(users)
-                .values({ uid: finalUid, email, displayName, role: role || 'patient', photoURL: photoURL || null })
+                .values({ uid, email: normalizedEmail, displayName, role: role || 'practitioner', photoURL })
                 .returning();
             return res.json(inserted);
         }
     } catch (error) {
-        console.error('Error creating/updating user:', error);
+        console.error('Error creating user:', error);
         res.status(500).json({ error: 'Failed to create user', message: String(error) });
     }
 });
 
-// Get User by UID or Email
-app.get('/api/users/:idOrEmail', async (req, res) => {
+// Get User by UID
+app.get('/api/users/:uid', async (req, res) => {
     try {
-        const { idOrEmail } = req.params;
-        const searchStr = String(idOrEmail).toLowerCase();
-        const allUsers = await db.select().from(users);
-
-        const user = allUsers.find(u => 
-            u.uid === idOrEmail || 
-            (u.email && u.email.toLowerCase() === searchStr)
-        );
-
+        const { uid } = req.params;
+        const [user] = await db.select().from(users).where(eq(users.uid, uid));
         if (!user) return res.status(404).json({ error: 'User not found' });
         res.json(user);
     } catch (error) {
         console.error('Error fetching user:', error);
         res.status(500).json({ error: 'Failed to fetch user', message: String(error) });
+    }
+});
+
+// Get User by Email
+app.get('/api/users/by-email/:email', async (req, res) => {
+    try {
+        const { email } = req.params;
+        const normalized = decodeURIComponent(email).trim().toLowerCase();
+        const [user] = await db.select().from(users).where(eq(users.email, normalized));
+        if (!user) return res.status(404).json({ error: 'User not found' });
+        res.json(user);
+    } catch (error) {
+        console.error('Error fetching user by email:', error);
+        res.status(500).json({ error: 'Failed to fetch user by email', message: String(error) });
     }
 });
 
@@ -134,15 +290,22 @@ app.put('/api/patients/:id', async (req, res) => {
         const { id } = req.params;
         const data = req.body;
         const { practitionerId, name, age, sex, cause, ...rest } = data;
-        const medicalData = rest;
+
+        const [existing] = await db.select().from(patients).where(eq(patients.id, id));
+        if (!existing) {
+            return res.status(404).json({ error: 'Patient not found' });
+        }
+
+        const existingMedical = (existing.medicalData as Record<string, any>) || {};
+        const mergedMedicalData = { ...existingMedical, ...rest };
 
         const [updated] = await db.update(patients)
             .set({
-                name,
-                age,
-                sex,
-                cause,
-                medicalData,
+                name: name !== undefined ? name : existing.name,
+                age: age !== undefined && age !== null && age !== '' ? String(age) : existing.age,
+                sex: sex !== undefined ? sex : existing.sex,
+                cause: cause !== undefined ? cause : existing.cause,
+                medicalData: mergedMedicalData,
                 updatedAt: new Date()
             })
             .where(eq(patients.id, id))
@@ -152,6 +315,21 @@ app.put('/api/patients/:id', async (req, res) => {
     } catch (error) {
         console.error('Error updating patient:', error);
         res.status(500).json({ error: 'Failed to update patient', message: String(error) });
+    }
+});
+
+// Delete Patient
+app.delete('/api/patients/:id', async (req, res) => {
+    try {
+        const { id } = req.params;
+        const deleted = await db.delete(patients).where(eq(patients.id, id)).returning();
+        if (deleted.length === 0) {
+            return res.status(404).json({ error: 'Patient not found' });
+        }
+        res.json({ success: true, id });
+    } catch (error) {
+        console.error('Error deleting patient:', error);
+        res.status(500).json({ error: 'Failed to delete patient', message: String(error) });
     }
 });
 
@@ -175,19 +353,25 @@ app.get('/api/patients', async (req, res) => {
     }
 });
 
-// Get Patient Detail (with UID/email fallback)
+// Get Patient Detail (exact match priority, then UID/name/email fallback)
 app.get('/api/patients/:id', async (req, res) => {
     try {
         const { id } = req.params;
-        const searchStr = String(id).toLowerCase();
-        
+        const searchStr = String(id).trim().toLowerCase();
+
         const allPatients = await db.select().from(patients);
-        const patient = allPatients.find(p => 
-            p.id.toLowerCase() === searchStr ||
-            p.id.toLowerCase().includes(searchStr) ||
-            p.name.toLowerCase().includes(searchStr) ||
-            ((p.medicalData as any)?.email && (p.medicalData as any).email.toLowerCase() === searchStr)
-        );
+        const patient =
+            allPatients.find(p => p.id.toLowerCase() === searchStr) ||
+            allPatients.find(
+                p =>
+                    (p.medicalData as any)?.email &&
+                    String((p.medicalData as any).email).toLowerCase() === searchStr
+            ) ||
+            allPatients.find(
+                p =>
+                    p.id.toLowerCase().includes(searchStr) ||
+                    p.name.toLowerCase().includes(searchStr)
+            );
 
         if (!patient) return res.status(404).json({ error: 'Patient not found' });
 
@@ -419,73 +603,160 @@ app.post('/api/conversations/:userId', async (req, res) => {
     }
 });
 
-// --- ML PREDICTION ---
+// --- ML PREDICTION (v2 — questionnaire-based, single 25-diagnosis model) ---
 const modelCache: { [key: string]: ort.InferenceSession } = {};
+let featureColumns: string[] = [];
+let labelMap: { [key: string]: string } = {};
 
+// Load feature columns and label map at startup
+const fs = require('fs');
+try {
+    const fcPath = path.join(__dirname, 'ml', 'models', 'feature_columns.json');
+    const lmPath = path.join(__dirname, 'ml', 'models', 'label_map.json');
+    if (fs.existsSync(fcPath)) {
+        featureColumns = JSON.parse(fs.readFileSync(fcPath, 'utf-8'));
+        console.log(`Loaded ${featureColumns.length} feature columns`);
+    }
+    if (fs.existsSync(lmPath)) {
+        labelMap = JSON.parse(fs.readFileSync(lmPath, 'utf-8'));
+        console.log(`Loaded ${Object.keys(labelMap).length} diagnosis labels`);
+    }
+} catch (e) {
+    console.warn('Could not load ML metadata (model may not be trained yet):', e);
+}
+
+// Helper: encode questionnaire answers (supports both AddPatient camelCase & CSV snake_case)
+function encodeFeatures(answers: any): number[] {
+    return encodeFeaturesForModel(answers, featureColumns);
+}
+
+// GET endpoint to return available diagnoses and feature info
+app.get('/api/ml/info', (req, res) => {
+    res.json({
+        numFeatures: featureColumns.length,
+        numDiagnoses: Object.keys(labelMap).length,
+        diagnoses: labelMap,
+        modelLoaded: !!modelCache['vertigo_diagnosis']
+    });
+});
+
+// POST predict endpoint — accepts questionnaire answers or 123-feature vector
 app.post('/api/predict', async (req, res) => {
     try {
-        const { task, featureSet, features } = req.body;
-        
-        if (!task || !featureSet || !features || !Array.isArray(features)) {
-            return res.status(400).json({ error: 'Missing or invalid parameters' });
+        const answers = req.body;
+
+        if (!answers || typeof answers !== 'object') {
+            return res.status(400).json({ error: 'Missing questionnaire answers in request body' });
         }
-        
-        const modelName = `task${task}_${featureSet}`;
+
+        // Raw float vector format (must match expected model dimension)
+        if (answers.features && Array.isArray(answers.features)) {
+            if (featureColumns.length > 0 && answers.features.length !== featureColumns.length) {
+                return res.status(400).json({
+                    error: `Invalid feature vector length: received ${answers.features.length}, expected ${featureColumns.length}. Send questionnaire object fields instead.`
+                });
+            }
+
+            const modelName = 'vertigo_diagnosis';
+            const modelPath = path.join(__dirname, 'ml', 'models', `${modelName}.onnx`);
+
+            if (!modelCache[modelName]) {
+                try {
+                    modelCache[modelName] = await ort.InferenceSession.create(modelPath);
+                } catch (err) {
+                    console.error(`Failed to load model:`, err);
+                    return res.status(404).json({ error: 'Model not found or failed to load', details: String(err) });
+                }
+            }
+
+            const session = modelCache[modelName];
+            const inputName = session.inputNames[0];
+            const tensor = new ort.Tensor('float32', Float32Array.from(answers.features), [1, answers.features.length]);
+            const feeds: Record<string, ort.Tensor> = {};
+            feeds[inputName] = tensor;
+            const results = await session.run(feeds);
+
+            const labelTensor = results[session.outputNames[0]];
+            const diagnosisIdx = Number(labelTensor.data[0]);
+            const diagnosisName = labelMap[String(diagnosisIdx)] || `Unknown (${diagnosisIdx})`;
+
+            let confidence = 0;
+            if (session.outputNames.length > 1) {
+                const probsTensor = results[session.outputNames[1]];
+                try {
+                    const vals = Array.from(probsTensor.data as any).filter((v: any) => typeof v === 'number');
+                    if (vals.length > 0) confidence = Math.max(...(vals as number[]));
+                } catch (e) { /* ignore */ }
+            }
+
+            return res.json({ diagnosis: diagnosisIdx, diagnosisName, confidence });
+        }
+
+        // New mode: encode questionnaire answers
+        if (featureColumns.length === 0) {
+            return res.status(500).json({ error: 'Model metadata not loaded. Train the model first.' });
+        }
+
+        const featureVector = encodeFeatures(answers);
+
+        const modelName = 'vertigo_diagnosis';
         const modelPath = path.join(__dirname, 'ml', 'models', `${modelName}.onnx`);
-        
+
         if (!modelCache[modelName]) {
             try {
                 modelCache[modelName] = await ort.InferenceSession.create(modelPath);
             } catch (err) {
-                console.error(`Failed to load model ${modelName}:`, err);
-                return res.status(404).json({ error: `Model ${modelName} not found or failed to load`, details: String(err) });
+                console.error(`Failed to load model:`, err);
+                return res.status(404).json({ error: 'Model not found or failed to load', details: String(err) });
             }
         }
-        
+
         const session = modelCache[modelName];
-        
         const inputName = session.inputNames[0];
-        const tensor = new ort.Tensor('float32', Float32Array.from(features), [1, features.length]);
+        const tensor = new ort.Tensor('float32', Float32Array.from(featureVector), [1, featureVector.length]);
         const feeds: Record<string, ort.Tensor> = {};
         feeds[inputName] = tensor;
-        
+
         const results = await session.run(feeds);
-        
-        const outputNameLabel = session.outputNames[0];
-        const outputNameProbs = session.outputNames.length > 1 ? session.outputNames[1] : null;
-        
-        const labelTensor = results[outputNameLabel];
-        let diagnosis = Number(labelTensor.data[0]);
+
+        const labelTensor = results[session.outputNames[0]];
+        const diagnosisIdx = Number(labelTensor.data[0]);
+        const diagnosisName = labelMap[String(diagnosisIdx)] || `Unknown (${diagnosisIdx})`;
+
         let confidence = 0;
-        
-        if (outputNameProbs) {
-            const probsTensor = results[outputNameProbs];
+        let allProbabilities: { [key: string]: number } = {};
+
+        if (session.outputNames.length > 1) {
+            const probsTensor = results[session.outputNames[1]];
             try {
-                if (probsTensor.data && probsTensor.data.length > 0) {
-                    const vals = Array.from(probsTensor.data as any).map(Number);
-                    if (Number(task) === 1) {
-                        const margin = vals[1] !== undefined ? vals[1] : vals[0];
-                        const prob = 1 / (1 + Math.exp(-margin));
-                        confidence = diagnosis === 1 ? prob : (1 - prob);
-                    } else {
-                        if (vals[diagnosis] !== undefined && vals[diagnosis] >= 0 && vals[diagnosis] <= 1) {
-                            confidence = vals[diagnosis];
-                        } else {
-                            confidence = Math.max(...vals);
-                        }
+                const vals = Array.from(probsTensor.data as any).filter((v: any) => typeof v === 'number') as number[];
+                if (vals.length > 0) {
+                    confidence = Math.max(...vals);
+                    // Map probabilities to diagnosis names
+                    for (let i = 0; i < vals.length; i++) {
+                        const name = labelMap[String(i)] || `Class ${i}`;
+                        allProbabilities[name] = Math.round(vals[i] * 10000) / 100; // percentage with 2 decimals
                     }
                 }
             } catch (e) {
                 console.error('Error extracting probabilities:', e);
             }
         }
-        
+
+        // Get top 3 differential diagnoses
+        const topDiagnoses = Object.entries(allProbabilities)
+            .sort((a, b) => b[1] - a[1])
+            .slice(0, 5)
+            .map(([name, prob]) => ({ name, probability: prob }));
+
         res.json({
-            diagnosis,
+            diagnosis: diagnosisIdx,
+            diagnosisName,
             confidence,
-            rawLabel: Number(labelTensor.data[0]) // BigInt safely cast to Number
+            topDiagnoses,
+            featureCount: featureVector.length
         });
-        
+
     } catch (error) {
         console.error('Error during ML prediction:', error);
         res.status(500).json({ error: 'Failed to run prediction', message: String(error) });
@@ -495,3 +766,4 @@ app.post('/api/predict', async (req, res) => {
 app.listen(PORT, '0.0.0.0', () => {
     console.log(`Server running on http://0.0.0.0:${PORT}`);
 });
+
