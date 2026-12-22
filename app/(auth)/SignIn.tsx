@@ -89,8 +89,8 @@ export default function SignIn() {
     setError("");
     setIsLoading(true);
     try {
-      await signIn(email, password, selectedRole);
-      const storedRole = ((await AsyncStorage.getItem("userRole")) as UserRole) || selectedRole;
+      const signedInUser = await signIn(email, password, selectedRole);
+      const storedRole = signedInUser?.role || ((await AsyncStorage.getItem("userRole")) as UserRole) || selectedRole;
       setShowAuthModal(false);
       if (storedRole === "patient") {
         router.replace("/(patient)/PatientHome");

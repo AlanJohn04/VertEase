@@ -28,6 +28,7 @@ export interface MLPredictionResult {
   topDiagnoses?: DifferentialDiagnosisItem[];
   safetyClassification?: VertigoClassificationResult;
   isCentralRedFlagTriggered?: boolean;
+  hasInsufficientData?: boolean;
   disclaimer: string;
 }
 
@@ -209,9 +210,82 @@ export function parseDurationMinutes(patientData: any): number {
   return totalMinutes;
 }
 
+export function hasClinicalIntakeData(patientData: any): boolean {
+  if (!patientData || typeof patientData !== 'object') return false;
+
+  const hasNonEmptyString = (val: any) =>
+    typeof val === 'string' && val.trim().length > 0 && val.trim().toLowerCase() !== 'not specified';
+
+  const hasNonEmptyArray = (val: any) => Array.isArray(val) && val.length > 0;
+
+  const hasDurationValue = (val: any) => {
+    if (!val || typeof val !== 'object') return false;
+    return Object.values(val).some((v) => {
+      if (v === null || v === undefined || v === '') return false;
+      const num = Number(v);
+      return Number.isFinite(num) && num > 0;
+    });
+  };
+
+  if (hasNonEmptyString(patientData.onset)) return true;
+  if (hasNonEmptyString(patientData.vertigoSensation)) return true;
+  if (hasNonEmptyString(patientData.episodicOrPersistent)) return true;
+  if (hasNonEmptyString(patientData.vertigo)) return true;
+  if (hasNonEmptyString(patientData.vertigoProgression)) return true;
+  if (hasNonEmptyString(patientData.remission)) return true;
+  if (hasNonEmptyString(patientData.headMovementEffect)) return true;
+  if (hasNonEmptyString(patientData.nonVertigoSymptom)) return true;
+  if (hasNonEmptyString(patientData.additionalNotes)) return true;
+  if (hasNonEmptyString(patientData.cause)) return true;
+  if (patientData.isTrueVertigo === 'Yes' || patientData.isTrueVertigo === 'No') return true;
+  if (patientData.headInjury === 'Yes') return true;
+  if (patientData.recentAirTravelOrDiving === 'Yes') return true;
+  if (patientData.earMastoidSurgery === 'Yes') return true;
+  if (patientData.previousVertigoDiagnosis === 'Yes') return true;
+
+  if (hasDurationValue(patientData.duration)) return true;
+  if (hasDurationValue(patientData.episodeDuration)) return true;
+
+  if (hasNonEmptyArray(patientData.triggers)) return true;
+  if (hasNonEmptyArray(patientData.symptoms)) return true;
+  if (hasNonEmptyArray(patientData.earSymptoms)) return true;
+  if (hasNonEmptyArray(patientData.cerebellumSymptoms)) return true;
+  if (hasNonEmptyArray(patientData.cranialNerveSymptoms)) return true;
+  if (hasNonEmptyArray(patientData.comorbidities)) return true;
+  if (hasNonEmptyArray(patientData.antiepileptics)) return true;
+  if (hasNonEmptyArray(patientData.antipsychotics)) return true;
+  if (hasNonEmptyArray(patientData.ototoxicDrugs)) return true;
+  if (hasNonEmptyArray(patientData.medicationsTaken)) return true;
+  if (hasNonEmptyArray(patientData.episodes)) return true;
+  if (patientData.hitExam && typeof patientData.hitExam === 'object') return true;
+  if (patientData.classification && patientData.classification.primarySubtype) return true;
+
+  return false;
+}
+
 export async function fetchPatientMLPrediction(patientData: any): Promise<MLPredictionResult | null> {
   try {
     if (!patientData) return null;
+
+    // Gate: Do NOT run ONNX prediction on empty/blank patient accounts
+    if (!hasClinicalIntakeData(patientData)) {
+      return {
+        task1: {
+          diagnosis: -1,
+          confidence: 0,
+          label: 'Insufficient Clinical Data',
+          description:
+            'No vertigo symptoms, onset details, or clinical intake answers have been entered for this patient yet. Complete the patient intake questionnaire before generating a decision-support prediction.',
+        },
+        finalDiagnosis: 'Awaiting Clinical Intake Data',
+        primaryCategory: 'No Data Entered',
+        confidencePercent: 0,
+        topDiagnoses: [],
+        hasInsufficientData: true,
+        isCentralRedFlagTriggered: false,
+        disclaimer: DECISION_SUPPORT_DISCLAIMER,
+      };
+    }
 
     // 1. Normalize patient record to exact 123-feature questionnaire payload
     const normalizedPayload = normalizePatientToMLAnswers(patientData);
