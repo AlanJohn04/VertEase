@@ -10,6 +10,7 @@ import {
   Platform,
   Alert,
   ActivityIndicator,
+  Modal,
 } from "react-native";
 import {
   Checkbox,
@@ -53,24 +54,36 @@ const AddPatient: React.FC = () => {
   const router = useRouter();
   const { user } = useAuth();
   const params = useLocalSearchParams();
-  const isEditing = params.isEditing === "true";
-  const patientId = params.patientId as string;
+  const isSelfPatient = params.selfPatient === "true" || user?.role === "patient";
+  const [editingMode, setEditingMode] = useState(params.isEditing === "true");
+  const [activePatientId, setActivePatientId] = useState<string>(
+    (params.patientId as string) || ""
+  );
+  const [duplicateMatch, setDuplicateMatch] = useState<any | null>(null);
+  const isEditing = editingMode;
+  const patientId = activePatientId;
 
   useEffect(() => {
-    let mounted = true;
-    const checkAuthentication = () => {
-      if (!user) {
-        Alert.alert("Authentication Required", "You must be logged in as a practitioner to add patients.");
-        if (mounted) {
-          setTimeout(() => {
-            router.replace("/(tabs)/Home");
-          }, 100);
-        }
-      }
-    };
-    checkAuthentication();
-    return () => { mounted = false; };
-  }, [user]);
+    if (!user) {
+      Alert.alert("Authentication Required", "Please sign in to enter patient details.");
+      const t = setTimeout(() => router.replace("/SignIn"), 100);
+      return () => clearTimeout(t);
+    }
+    // Auto-fill Step 1 for patients entering/updating their own record
+    if (isSelfPatient && user) {
+      const selfId = (params.patientId as string) || user.patientCode || user.uid;
+      setActivePatientId(selfId);
+      setEditingMode(true);
+      setFormData((prev) => ({
+        ...prev,
+        id: prev.id && prev.id.startsWith("PAT-") ? prev.id : selfId,
+        name: prev.name || user.displayName || "",
+        email: prev.email || user.email || "",
+        age: prev.age || user.age || "",
+        sex: prev.sex || user.sex || "",
+      }));
+    }
+  }, [user, isSelfPatient]);
 
   useEffect(() => {
     const loadPatientData = async () => {
@@ -291,7 +304,7 @@ const AddPatient: React.FC = () => {
   };
 
   const nextStep = async () => {
-    if (step === 1 && !isEditing) {
+    if (step === 1 && !isEditing && !isSelfPatient) {
       const nameTrim = formData.name.trim();
       const emailTrim = formData.email.trim().toLowerCase();
       const ageTrim = String(formData.age || "").trim();
@@ -312,19 +325,7 @@ const AddPatient: React.FC = () => {
           if (checkRes.ok) {
             const checkData = await checkRes.json();
             if (checkData?.match && checkData?.patient?.id) {
-              const targetId = checkData.patient.id;
-              if (Platform.OS === "web") {
-                window.alert(
-                  `Existing patient found (${checkData.patient.name}, ID: ${targetId}). Redirecting to their record.`
-                );
-                router.push(`/PatientDetail/${targetId}`);
-              } else {
-                Alert.alert(
-                  "Existing Patient Found",
-                  `A matching record for ${checkData.patient.name} (ID: ${targetId}) already exists. Opening their record.`,
-                  [{ text: "Open Record", onPress: () => router.push(`/PatientDetail/${targetId}`) }]
-                );
-              }
+              setDuplicateMatch(checkData.patient);
               return;
             }
           }
@@ -378,28 +379,40 @@ const AddPatient: React.FC = () => {
   const handleSubmit = async (customOverrides?: any, showAlert = true) => {
     try {
       if (!user?.uid) {
-        Alert.alert("Error", "Unable to identify current practitioner. Please login again.");
+        Alert.alert("Error", "Unable to identify current user. Please login again.");
         return;
       }
 
-      const practitionerId = user.uid;
+      const practitionerId = isSelfPatient
+        ? user.matchedPractitionerUid || "unassigned"
+        : user.uid;
 
       const patientData = {
         ...formData,
         ...(customOverrides || {}),
         practitionerId,
+        ...(isSelfPatient ? { patientUid: user.uid } : {}),
         updatedAt: new Date().toISOString(),
       };
 
       if (isEditing && patientId) {
-        // Update existing patient
+        // Update existing patient (or fall back to POST upsert if not yet created)
         console.log("Updating patient via API...");
-        const response = await fetch(`${API_BASE_URL}/patients/${patientId}`, {
+        const response = await fetch(`${API_BASE_URL}/patients/${encodeURIComponent(patientId)}`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(patientData)
         });
-        if (!response.ok) throw new Error("Failed to update patient");
+        if (response.status === 404) {
+          const postRes = await fetch(`${API_BASE_URL}/patients`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ...patientData, id: patientId })
+          });
+          if (!postRes.ok) throw new Error("Failed to save patient record");
+        } else if (!response.ok) {
+          throw new Error("Failed to update patient");
+        }
       } else {
         // Add new patient
         console.log("Submitting new patient data:", JSON.stringify(patientData, null, 2));
@@ -425,12 +438,18 @@ const AddPatient: React.FC = () => {
         new Date().toISOString()
       );
       if (showAlert) {
-        Alert.alert("Success", "Patient saved successfully!", [
-          {
-            text: "OK",
-            onPress: () => router.replace("/(tabs)/Home"),
-          },
-        ]);
+        const homeRoute = isSelfPatient ? "/(patient)/PatientHome" : "/(tabs)/Home";
+        if (Platform.OS === "web") {
+          window.alert("Patient saved successfully!");
+          router.replace(homeRoute);
+        } else {
+          Alert.alert("Success", "Patient saved successfully!", [
+            {
+              text: "OK",
+              onPress: () => router.replace(homeRoute),
+            },
+          ]);
+        }
       }
     } catch (error) {
       console.error("Error:", error);
@@ -2060,6 +2079,127 @@ const AddPatient: React.FC = () => {
         }}
         onSubmitVerification={handleOtoneuroVerificationSubmit}
       />
+      <Modal
+        visible={Boolean(duplicateMatch)}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setDuplicateMatch(null)}
+      >
+        <View
+          style={{
+            flex: 1,
+            backgroundColor: "rgba(15, 23, 42, 0.55)",
+            justifyContent: "center",
+            alignItems: "center",
+            padding: 20,
+          }}
+        >
+          <View
+            style={{
+              backgroundColor: "#FFFFFF",
+              borderRadius: 20,
+              padding: 22,
+              width: "100%",
+              maxWidth: 420,
+            }}
+          >
+            <Text style={{ fontSize: 18, fontWeight: "800", color: "#0F172A", marginBottom: 6 }}>
+              Existing Patient Record Found
+            </Text>
+            <Text style={{ fontSize: 14, color: "#475569", marginBottom: 14, lineHeight: 20 }}>
+              {duplicateMatch?.name} (ID: {duplicateMatch?.id}) matches the entered Name, Email, Age, and Sex. What would you like to do?
+            </Text>
+
+            <TouchableOpacity
+              style={{
+                backgroundColor: "#00796B",
+                borderRadius: 12,
+                paddingVertical: 12,
+                alignItems: "center",
+                marginBottom: 10,
+              }}
+              onPress={() => {
+                const targetId = duplicateMatch?.id;
+                setDuplicateMatch(null);
+                if (targetId) router.push(`/PatientDetail/${targetId}`);
+              }}
+            >
+              <Text style={{ color: "#FFFFFF", fontWeight: "700", fontSize: 14 }}>
+                View Existing Record & ML Result
+              </Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={{
+                backgroundColor: "#E0F2F1",
+                borderWidth: 1,
+                borderColor: "#2D9F88",
+                borderRadius: 12,
+                paddingVertical: 12,
+                alignItems: "center",
+                marginBottom: 10,
+              }}
+              onPress={async () => {
+                const targetId = duplicateMatch?.id;
+                setDuplicateMatch(null);
+                if (!targetId) return;
+                try {
+                  const res = await fetch(`${API_BASE_URL}/patients/${encodeURIComponent(targetId)}`);
+                  if (res.ok) {
+                    const existing = await res.json();
+                    setFormData((prev) => ({
+                      ...prev,
+                      ...existing,
+                      ...(existing.medicalData || {}),
+                      id: targetId,
+                    }));
+                  } else {
+                    setFormData((prev) => ({ ...prev, id: targetId }));
+                  }
+                } catch {
+                  setFormData((prev) => ({ ...prev, id: targetId }));
+                }
+                setActivePatientId(targetId);
+                setEditingMode(true);
+                setStep(2);
+              }}
+            >
+              <Text style={{ color: "#00796B", fontWeight: "700", fontSize: 14 }}>
+                Update Existing Patient's Data
+              </Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={{
+                backgroundColor: "#F8FAFC",
+                borderWidth: 1,
+                borderColor: "#CBD5E1",
+                borderRadius: 12,
+                paddingVertical: 11,
+                alignItems: "center",
+                marginBottom: 8,
+              }}
+              onPress={() => {
+                setDuplicateMatch(null);
+                setStep(2);
+              }}
+            >
+              <Text style={{ color: "#334155", fontWeight: "700", fontSize: 14 }}>
+                Insert as New Patient Details
+              </Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={{ paddingVertical: 8, alignItems: "center" }}
+              onPress={() => setDuplicateMatch(null)}
+            >
+              <Text style={{ color: "#64748B", fontWeight: "600", fontSize: 13 }}>
+                Cancel
+              </Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      </Modal>
     </KeyboardAvoidingView>
   );
 };

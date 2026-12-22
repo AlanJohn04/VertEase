@@ -176,8 +176,16 @@ export default function PatientHome() {
 
   const severity = getSeverityLevel(conditionName);
 
+  const myRecordId = patientData?.id || user?.patientCode || user?.uid || "";
+
   const quickActions = [
-    { label: "Log Episode", icon: "journal", color: "#0EA5E9", bg: "#E0F2FE", route: "/(patient)/LogEpisode" },
+    {
+      label: "Log Episode",
+      icon: "journal",
+      color: "#0EA5E9",
+      bg: "#E0F2FE",
+      route: `/AddPatient?isEditing=true&patientId=${encodeURIComponent(myRecordId)}&selfPatient=true`,
+    },
     { label: "Exercises", icon: "fitness", color: "#22C55E", bg: "#DCFCE7", route: "/(patient)/Exercises" },
     { label: "Ask AI", icon: "star", color: "#A855F7", bg: "#F3E8FF", route: "/(tabs)/ChatBot" },
     { label: "Checkups", icon: "calendar", color: "#D97706", bg: "#FEF3C7", route: "/(patient)/Checkups" },

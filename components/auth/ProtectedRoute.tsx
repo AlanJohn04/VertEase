@@ -43,13 +43,19 @@ const ProtectedRoute: React.FC<ProtectedRouteProps> = ({ children }) => {
       firstSegment === "terms" ||
       !firstSegment;
 
+    const isPatientAllowedRoute =
+      inPatientGroup ||
+      firstSegment === "AddPatient" ||
+      firstSegment === "PatientDetail" ||
+      (inTabsGroup && secondSegment === "ChatBot");
+
     if (!user) {
       if (!inAuthGroup && !isPublicRoute) router.replace("/(auth)/SignIn");
     } else {
       if (inAuthGroup) {
         if (user.role === "patient") router.replace("/(patient)/PatientHome");
         else router.replace("/(tabs)/Home");
-      } else if (user.role === "patient" && !inPatientGroup && !isPublicRoute) {
+      } else if (user.role === "patient" && !isPatientAllowedRoute && !isPublicRoute) {
         router.replace("/(patient)/PatientHome");
       } else if (
         user.role === "practitioner" &&
