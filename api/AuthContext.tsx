@@ -21,20 +21,51 @@ import { doc, getDoc } from "firebase/firestore"; // Import Firestore functions
 export type UserRole = "patient" | "practitioner";
 
 // Define user type
+export interface MatchedPractitionerInfo {
+  uid: string;
+  displayName: string | null;
+  email: string;
+  phoneNumber?: string | null;
+  practitionerCode?: string | null;
+  specialty?: string | null;
+  photoURL?: string | null;
+}
+
+export interface SignUpExtraFields {
+  specialty?: string;
+  age?: string;
+  sex?: string;
+}
+
 export interface User extends FirebaseUser {
   role?: UserRole;
-  // Add other Neon DB fields if needed here
+  patientCode?: string | null;
+  practitionerCode?: string | null;
+  specialty?: string | null;
+  age?: string | null;
+  sex?: string | null;
+  matchedPractitionerUid?: string | null;
+  matchedPractitioner?: MatchedPractitionerInfo | null;
 }
 
 // Define auth context type
 interface AuthContextType {
   user: User | null;
   loading: boolean;
-  signUp: (email: string, password: string, fullName: string, role: UserRole, profileImageURL?: string, phoneNumber?: string) => Promise<void>;
-  signIn: (email: string, password: string, preferredRole?: UserRole) => Promise<void>;
+  signUp: (
+    email: string,
+    password: string,
+    fullName: string,
+    role: UserRole,
+    profileImageURL?: string,
+    phoneNumber?: string,
+    extra?: SignUpExtraFields
+  ) => Promise<User>;
+  signIn: (email: string, password: string, preferredRole?: UserRole) => Promise<User>;
   resetPassword: (email: string) => Promise<void>;
   logout: () => Promise<void>;
   updateUserProfile: (displayName?: string, photoURL?: string) => Promise<void>;
+  refreshUser: () => Promise<void>;
   testLogin: (role: UserRole) => void;
 }
 
@@ -47,6 +78,108 @@ export const useAuth = (): AuthContextType => {
   }
   return context;
 };
+
+const SESSION_STORAGE_KEY = "vertease_session_user";
+const SESSION_COOKIE_NAME = "vertease_session";
+const THIRTY_DAYS_SECONDS = 60 * 60 * 24 * 30;
+
+function writeSessionCookie(payload: Record<string, any> | null) {
+  if (typeof document === "undefined") return;
+  try {
+    if (!payload) {
+      document.cookie = `${SESSION_COOKIE_NAME}=; path=/; max-age=0; SameSite=Lax`;
+      return;
+    }
+    const encoded = encodeURIComponent(JSON.stringify(payload));
+    document.cookie = `${SESSION_COOKIE_NAME}=${encoded}; path=/; max-age=${THIRTY_DAYS_SECONDS}; SameSite=Lax`;
+  } catch (err) {
+    console.warn("Cookie persistence notice:", err);
+  }
+}
+
+function readSessionCookie(): Record<string, any> | null {
+  if (typeof document === "undefined") return null;
+  try {
+    const match = document.cookie
+      .split(";")
+      .map((c) => c.trim())
+      .find((c) => c.startsWith(`${SESSION_COOKIE_NAME}=`));
+    if (!match) return null;
+    const raw = match.slice(SESSION_COOKIE_NAME.length + 1);
+    return raw ? JSON.parse(decodeURIComponent(raw)) : null;
+  } catch {
+    return null;
+  }
+}
+
+function serializeSessionUser(u: User) {
+  return {
+    uid: u.uid,
+    email: u.email,
+    displayName: u.displayName || null,
+    role: u.role || "patient",
+    photoURL: u.photoURL || null,
+    phoneNumber: u.phoneNumber || null,
+    patientCode: u.patientCode || null,
+    practitionerCode: u.practitionerCode || null,
+    specialty: u.specialty || null,
+    age: u.age || null,
+    sex: u.sex || null,
+    matchedPractitionerUid: u.matchedPractitionerUid || null,
+    matchedPractitioner: u.matchedPractitioner || null,
+    emailVerified: Boolean(u.emailVerified),
+  };
+}
+
+async function persistSession(u: User) {
+  const snapshot = serializeSessionUser(u);
+  writeSessionCookie(snapshot);
+  await AsyncStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(snapshot));
+  await AsyncStorage.setItem("userId", snapshot.uid);
+  if (snapshot.role) await AsyncStorage.setItem("userRole", snapshot.role);
+}
+
+async function clearPersistedSession() {
+  writeSessionCookie(null);
+  await AsyncStorage.multiRemove([
+    SESSION_STORAGE_KEY,
+    "userRole",
+    "userId",
+    "practitionerId",
+    "patients",
+    "patientsLastUpdated",
+  ]);
+  if (typeof window !== "undefined" && window.localStorage) {
+    window.localStorage.removeItem("DEV_MOCK_AUTH");
+    window.localStorage.removeItem("userId");
+    window.localStorage.removeItem("userRole");
+  }
+}
+
+async function loadPersistedSession(): Promise<User | null> {
+  try {
+    const cookieData = readSessionCookie();
+    if (cookieData?.uid) {
+      return cookieData as unknown as User;
+    }
+    const raw = await AsyncStorage.getItem(SESSION_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed?.uid) {
+        writeSessionCookie(parsed);
+        return parsed as unknown as User;
+      }
+    }
+    const storedUid = await AsyncStorage.getItem("userId");
+    if (storedUid) {
+      const storedRole = ((await AsyncStorage.getItem("userRole")) as UserRole) || "patient";
+      return { uid: storedUid, role: storedRole } as unknown as User;
+    }
+  } catch (err) {
+    console.warn("Error restoring persisted session:", err);
+  }
+  return null;
+}
 
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({
   children,
@@ -122,72 +255,84 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({
       console.log("Using Mock Auth for development / E2E verification");
       setUser(MOCK_USER);
       setLoading(false);
-      return; 
-    }
-
-    console.log("Setting up auth state listener");
-
-    // Listen for auth state changes
-    const auth = getAuthInstance();
-    if (!auth) {
-      console.warn("Firebase Auth unavailable. Checking local session or starting logged out.");
-      AsyncStorage.getItem("userId").then(async (storedUid) => {
-        if (storedUid) {
-          const storedRole = ((await AsyncStorage.getItem("userRole")) as UserRole) || "patient";
-          setUser({ ...MOCK_USER, uid: storedUid, role: storedRole });
-        } else {
-          setUser(null);
-        }
-        setLoading(false);
-      });
       return;
     }
+
+    let mounted = true;
+
+    // 1. Immediately restore persisted cookie / AsyncStorage session so page refresh never forces logout
+    const restoreSession = async () => {
+      const cached = await loadPersistedSession();
+      if (cached && mounted) {
+        setUser(cached);
+        // Refresh full DB profile silently in the background
+        try {
+          const res = await fetch(`${API_BASE_URL}/users/${encodeURIComponent(cached.uid)}`);
+          if (res.ok && mounted) {
+            const dbUser = await res.json();
+            const merged = { ...cached, ...dbUser } as User;
+            setUser(merged);
+            await persistSession(merged);
+          }
+        } catch (err) {
+          console.warn("Background session refresh skipped:", err);
+        }
+        if (mounted) setLoading(false);
+      }
+      return cached;
+    };
+
+    const auth = getAuthInstance();
+    if (!auth) {
+      restoreSession().finally(() => {
+        if (mounted) setLoading(false);
+      });
+      return () => {
+        mounted = false;
+      };
+    }
+
+    let sessionRestored: User | null = null;
+    restoreSession().then((cached) => {
+      sessionRestored = cached;
+    });
+
     const unsubscribe = onAuthStateChanged(auth, async (firebaseUser) => {
       if (firebaseUser) {
         try {
-          console.log("User authenticated:", firebaseUser.uid);
-
-          // Get user data from Backend (with Fallback)
           const userData = await fetchUserFromBackend(firebaseUser);
+          const storedRole = (await AsyncStorage.getItem("userRole")) as UserRole | null;
+          const resolvedRole = (userData?.role || storedRole || "patient") as UserRole;
+          const mergedUser: User = {
+            ...firebaseUser,
+            ...(userData || {}),
+            role: resolvedRole,
+          } as User;
 
-          if (userData && userData.role) {
-            console.log("Retrieved role:", userData.role);
-
-            // Create user with role
-            const userWithRole = {
-              ...firebaseUser,
-              role: userData.role,
-            };
-
-            setUser(userWithRole);
-
-            // Store user ID and role in AsyncStorage for persistence
-            await AsyncStorage.setItem("userId", firebaseUser.uid);
-            await AsyncStorage.setItem("userRole", userData.role);
-          } else {
-            console.warn("User role could not be determined.");
-            // Try to recover from AsyncStorage if offline?
-            const storedRole = await AsyncStorage.getItem("userRole");
-            if (storedRole) {
-              setUser({ ...firebaseUser, role: storedRole as UserRole });
-            } else {
-              setUser(firebaseUser as User);
-            }
+          if (mounted) {
+            setUser(mergedUser);
+            await persistSession(mergedUser);
           }
         } catch (error) {
           console.error("Error setting up user:", error);
-          setUser(firebaseUser as User);
+          if (mounted) setUser(firebaseUser as User);
         }
       } else {
-        console.log("User signed out");
-        setUser(null);
-        await AsyncStorage.removeItem("userId");
-        await AsyncStorage.removeItem("userRole");
+        // Keep persisted cookie/AsyncStorage session until the user manually logs out!
+        const stillCached = sessionRestored || (await loadPersistedSession());
+        if (stillCached) {
+          if (mounted) setUser(stillCached);
+        } else if (mounted) {
+          setUser(null);
+        }
       }
-      setLoading(false);
+      if (mounted) setLoading(false);
     });
 
-    return unsubscribe;
+    return () => {
+      mounted = false;
+      unsubscribe();
+    };
   }, []);
 
   // Sign up function
@@ -197,14 +342,59 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({
     fullName: string,
     role: UserRole,
     profileImageURL?: string,
-    phoneNumber?: string
-  ) => {
+    phoneNumber?: string,
+    extra?: SignUpExtraFields
+  ): Promise<User> => {
+    const cleanEmail = email.trim().toLowerCase();
     try {
       setLoading(true);
       const auth = getAuthInstance();
 
+      // If Firebase Auth is not configured (no valid API key), register directly in Neon DB
+      if (!auth) {
+        const directUid = `user-${cleanEmail.replace(/[^a-z0-9]/g, '')}`;
+        const res = await fetch(`${API_BASE_URL}/users`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            uid: directUid,
+            email: cleanEmail,
+            displayName: fullName,
+            role,
+            photoURL: profileImageURL || null,
+            phoneNumber: phoneNumber || null,
+            specialty: extra?.specialty || null,
+            age: extra?.age || null,
+            sex: extra?.sex || null,
+          }),
+        });
+        if (!res.ok) {
+          throw new Error("Failed to create account in database. Please ensure the backend server is running.");
+        }
+        const dbUser = await res.json();
+        const createdUser: User = {
+          uid: dbUser?.uid || directUid,
+          email: cleanEmail,
+          displayName: dbUser?.displayName || fullName,
+          role,
+          photoURL: dbUser?.photoURL || profileImageURL || null,
+          phoneNumber: dbUser?.phoneNumber || phoneNumber || null,
+          patientCode: dbUser?.patientCode || null,
+          practitionerCode: dbUser?.practitionerCode || null,
+          specialty: dbUser?.specialty || extra?.specialty || null,
+          age: dbUser?.age || extra?.age || null,
+          sex: dbUser?.sex || extra?.sex || null,
+          matchedPractitionerUid: dbUser?.matchedPractitionerUid || null,
+          matchedPractitioner: dbUser?.matchedPractitioner || null,
+          emailVerified: true,
+        } as unknown as User;
+        await persistSession(createdUser);
+        setUser(createdUser);
+        return createdUser;
+      }
+
       // 1. Create user in Firebase Auth
-      const userCredential = await createUserWithEmailAndPassword(auth, email, password);
+      const userCredential = await createUserWithEmailAndPassword(auth, cleanEmail, password);
       const newUser = userCredential.user;
 
       await updateProfile(newUser, {
@@ -212,7 +402,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({
         photoURL: profileImageURL || null,
       });
 
-      // 2. Create user in Neon DB via API
+      // 2. Create user in Neon DB via API (generates patientCode or practitionerCode)
       const response = await fetch(`${API_BASE_URL}/users`, {
         method: 'POST',
         headers: {
@@ -220,11 +410,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({
         },
         body: JSON.stringify({
           uid: newUser.uid,
-          email,
+          email: cleanEmail,
           displayName: fullName,
           role,
           photoURL: profileImageURL || null,
           phoneNumber: phoneNumber || null,
+          specialty: extra?.specialty || null,
+          age: extra?.age || null,
+          sex: extra?.sex || null,
         }),
       });
 
@@ -232,183 +425,218 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({
         throw new Error("Failed to create user in database");
       }
 
-      console.log(`User created in Backend with role: ${role}`);
+      const dbUser = await response.json();
+      console.log(`User created in Backend with role: ${role}`, dbUser?.patientCode || dbUser?.practitionerCode);
 
-      // 3. Update local state
-      await AsyncStorage.setItem("userId", newUser.uid);
-      await AsyncStorage.setItem("userRole", role);
-
-      const userWithRole = {
+      const userWithRole: User = {
         ...newUser,
-        role: role,
-      };
+        ...dbUser,
+        role,
+      } as User;
+      await persistSession(userWithRole);
       setUser(userWithRole);
-
-      // Handle profile image organization if needed (Firebase Storage logic remains)
-      if (profileImageURL) {
-        // ... existing image logic ...
-      }
-
+      return userWithRole;
     } catch (error: any) {
-      console.warn("Firebase signup error, using dev fallback:", error?.message || error);
-      try {
-        const cleanEmail = email.trim().toLowerCase();
-        const fallbackUid = `user-${cleanEmail.replace(/[^a-z0-9]/g, '')}`;
-        const fallbackUser: User = {
-          uid: fallbackUid,
-          email: cleanEmail,
-          displayName: fullName,
-          role: role,
-          photoURL: profileImageURL || null,
-          phoneNumber: phoneNumber || null,
-          emailVerified: true,
-        } as unknown as User;
-
-        try {
-          await fetch(`${API_BASE_URL}/users`, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-            },
-            body: JSON.stringify({
-              uid: fallbackUid,
-              email: cleanEmail,
-              displayName: fullName,
-              role,
-              photoURL: profileImageURL || null,
-              phoneNumber: phoneNumber || null,
-            }),
-          });
-        } catch (dbErr) {
-          console.warn("Failed to save fallback user to DB:", dbErr);
-        }
-
-        await AsyncStorage.setItem("userId", fallbackUid);
-        await AsyncStorage.setItem("userRole", role);
-        setUser(fallbackUser);
-        return;
-      } catch (fallbackErr) {
-        console.error("Signup fallback error:", fallbackErr);
-        throw error;
+      // If Firebase rejects because email is already in use, surface the error clearly
+      if (error?.code === 'auth/email-already-in-use') {
+        throw new Error("An account with this email already exists. Please sign in instead.");
       }
+      console.warn("Firebase signup error, using Neon DB fallback:", error?.message || error);
+      const fallbackUid = `user-${cleanEmail.replace(/[^a-z0-9]/g, '')}`;
+      let dbUser: any = {};
+      try {
+        const res = await fetch(`${API_BASE_URL}/users`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            uid: fallbackUid,
+            email: cleanEmail,
+            displayName: fullName,
+            role,
+            photoURL: profileImageURL || null,
+            phoneNumber: phoneNumber || null,
+            specialty: extra?.specialty || null,
+            age: extra?.age || null,
+            sex: extra?.sex || null,
+          }),
+        });
+        if (res.ok) {
+          dbUser = await res.json();
+        }
+      } catch (dbErr) {
+        console.warn("Failed to save fallback user to DB:", dbErr);
+      }
+
+      const fallbackUser: User = {
+        uid: dbUser?.uid || fallbackUid,
+        email: cleanEmail,
+        displayName: fullName,
+        role,
+        photoURL: profileImageURL || null,
+        phoneNumber: phoneNumber || null,
+        patientCode: dbUser?.patientCode || null,
+        practitionerCode: dbUser?.practitionerCode || null,
+        specialty: dbUser?.specialty || extra?.specialty || null,
+        age: dbUser?.age || extra?.age || null,
+        sex: dbUser?.sex || extra?.sex || null,
+        matchedPractitionerUid: dbUser?.matchedPractitionerUid || null,
+        matchedPractitioner: dbUser?.matchedPractitioner || null,
+        emailVerified: true,
+      } as unknown as User;
+
+      await persistSession(fallbackUser);
+      setUser(fallbackUser);
+      return fallbackUser;
     } finally {
       setLoading(false);
     }
   };
 
   // Sign in function
-  const signIn = async (email: string, password: string, preferredRole?: UserRole) => {
+  const signIn = async (email: string, password: string, preferredRole?: UserRole): Promise<User> => {
     try {
       setLoading(true);
       const cleanEmail = email.trim().toLowerCase();
 
-      // 1. Check Neon DB first by email to see if this user already exists with an assigned role
-      let dbRole: UserRole | undefined;
-      let dbDisplayName: string | undefined;
+      // 1. Check Neon DB first by email to see if this user already exists with an assigned role & codes
+      let dbData: any = null;
       try {
         const dbRes = await fetch(`${API_BASE_URL}/users/by-email/${encodeURIComponent(cleanEmail)}`);
         if (dbRes.ok) {
-          const dbData = await dbRes.json();
-          if (dbData?.role) {
-            dbRole = dbData.role as UserRole;
-          }
-          if (dbData?.displayName) {
-            dbDisplayName = dbData.displayName;
-          }
+          dbData = await dbRes.json();
         }
       } catch (dbCheckErr) {
         console.warn("Could not query DB by email during sign in:", dbCheckErr);
       }
 
-      // Handle predefined test user credentials: test@gmail.com, doctor@gmail.com, patient@gmail.com
+      const dbRole: UserRole | undefined = dbData?.role;
+
+      // Handle predefined test user credentials only with exact demo password
       if (
         (cleanEmail === "test@gmail.com" && (password === "test1234" || password === "123456")) ||
-        (cleanEmail === "doctor@gmail.com" && (password === "test1234" || password === "123456" || password.length >= 6)) ||
-        (cleanEmail === "patient@gmail.com" && (password === "test1234" || password === "123456" || password.length >= 6))
+        (cleanEmail === "doctor@gmail.com" && (password === "test1234" || password === "123456")) ||
+        (cleanEmail === "patient@gmail.com" && (password === "test1234" || password === "123456"))
       ) {
         const assignedRole: UserRole = cleanEmail.includes("patient")
           ? "patient"
           : (cleanEmail.includes("doctor")
               ? "practitioner"
-              : (preferredRole || dbRole || (((await AsyncStorage.getItem("userRole")) as UserRole) || "practitioner")));
+              : (preferredRole || dbRole || "practitioner"));
 
-        const testUserObj: User = {
-          uid: `test-user-${cleanEmail.replace(/[^a-z0-9]/g, "")}`,
-          email: cleanEmail,
-          displayName: assignedRole === "practitioner" ? "Dr. Test Practitioner" : "Test Patient",
-          role: assignedRole,
-          photoURL: null,
-          emailVerified: true,
-        } as unknown as User;
-
-        // Upsert into Neon DB
+        const uid = dbData?.uid || `test-user-${cleanEmail.replace(/[^a-z0-9]/g, "")}`;
+        let syncedUser: any = dbData || {};
         try {
-          await fetch(`${API_BASE_URL}/users`, {
+          const syncRes = await fetch(`${API_BASE_URL}/users`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
-              uid: testUserObj.uid,
-              email: testUserObj.email,
-              displayName: testUserObj.displayName,
-              role: testUserObj.role,
-              photoURL: null
+              uid,
+              email: cleanEmail,
+              displayName: dbData?.displayName || (assignedRole === "practitioner" ? "Dr. Test Practitioner" : "Test Patient"),
+              role: assignedRole,
+              photoURL: dbData?.photoURL || null
             })
           });
+          if (syncRes.ok) syncedUser = await syncRes.json();
         } catch (e) {
           console.warn("Failed to sync test user to Neon DB:", e);
         }
 
-        await AsyncStorage.setItem("userId", testUserObj.uid);
-        await AsyncStorage.setItem("userRole", assignedRole);
-        setUser(testUserObj);
-        return;
-      }
-
-      try {
-        const auth = getAuthInstance();
-        const userCredential = await signInWithEmailAndPassword(auth, email, password);
-
-        const userData = await fetchUserFromBackend(userCredential.user);
-        const resolvedRole: UserRole = dbRole || (userData && userData.role) || preferredRole || ((await AsyncStorage.getItem("userRole")) as UserRole) || "practitioner";
-
-        await AsyncStorage.setItem("userId", userCredential.user.uid);
-        await AsyncStorage.setItem("userRole", resolvedRole);
-
-        setUser({ ...userCredential.user, role: resolvedRole } as User);
-      } catch (fbError: any) {
-        console.warn("Firebase signIn fallback activated:", fbError?.message || fbError);
-
-        // Fallback for custom / dev users: prioritize DB role > preferredRole > AsyncStorage > practitioner
-        const resolvedRole: UserRole = dbRole || preferredRole || ((await AsyncStorage.getItem("userRole")) as UserRole) || "practitioner";
-        const fallbackUid = `user-${cleanEmail.replace(/[^a-z0-9]/g, '')}`;
-        const fallbackUser: User = {
-          uid: fallbackUid,
+        const testUserObj: User = {
+          uid: syncedUser.uid || uid,
           email: cleanEmail,
-          displayName: dbDisplayName || cleanEmail.split('@')[0],
-          role: resolvedRole,
-          photoURL: null,
+          displayName: syncedUser.displayName || (assignedRole === "practitioner" ? "Dr. Test Practitioner" : "Test Patient"),
+          role: assignedRole,
+          photoURL: syncedUser.photoURL || null,
+          patientCode: syncedUser.patientCode || null,
+          practitionerCode: syncedUser.practitionerCode || null,
+          matchedPractitionerUid: syncedUser.matchedPractitionerUid || null,
+          matchedPractitioner: syncedUser.matchedPractitioner || null,
           emailVerified: true,
         } as unknown as User;
 
-        try {
-          await fetch(`${API_BASE_URL}/users`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              uid: fallbackUser.uid,
-              email: fallbackUser.email,
-              displayName: fallbackUser.displayName,
-              role: resolvedRole,
-              photoURL: null
-            })
-          });
-        } catch (e) {
-          console.warn("Failed to sync fallback user to Neon DB:", e);
+        await persistSession(testUserObj);
+        setUser(testUserObj);
+        return testUserObj;
+      }
+
+      const auth = getAuthInstance();
+      if (!auth) {
+        // Without Firebase Auth, strictly require an existing Neon DB account
+        if (!dbData) {
+          throw new Error("No account found for this email. Please sign up first.");
+        }
+        const resolvedRole: UserRole = (dbData.role as UserRole) || preferredRole || "patient";
+        const dbUserObj: User = {
+          ...dbData,
+          role: resolvedRole,
+          emailVerified: true,
+        } as unknown as User;
+        await persistSession(dbUserObj);
+        setUser(dbUserObj);
+        return dbUserObj;
+      }
+
+      try {
+        const userCredential = await signInWithEmailAndPassword(auth, cleanEmail, password);
+
+        const userData = (await fetchUserFromBackend(userCredential.user)) || dbData;
+        if (!userData) {
+          await signOut(auth);
+          throw new Error("No registered VertEase profile found for this email. Please sign up first.");
         }
 
-        await AsyncStorage.setItem("userId", fallbackUser.uid);
-        await AsyncStorage.setItem("userRole", resolvedRole);
-        setUser(fallbackUser);
+        const resolvedRole: UserRole =
+          (userData.role as UserRole) ||
+          dbRole ||
+          preferredRole ||
+          "practitioner";
+
+        const mergedUser: User = {
+          ...userCredential.user,
+          ...userData,
+          role: resolvedRole,
+        } as User;
+        await persistSession(mergedUser);
+        setUser(mergedUser);
+        return mergedUser;
+      } catch (fbError: any) {
+        const code = fbError?.code || "";
+        if (code === 'auth/user-not-found' && !dbData) {
+          throw new Error("No account found for this email. Please sign up first.");
+        }
+        if (code === 'auth/wrong-password') {
+          throw new Error("Incorrect password. Please try again.");
+        }
+        if (code === 'auth/invalid-credential' || code === 'auth/invalid-email') {
+          if (!dbData) {
+            throw new Error("No account found for this email. Please sign up first.");
+          }
+          throw new Error("Invalid email or password. Please check your credentials.");
+        }
+        if (code === 'auth/too-many-requests') {
+          throw new Error("Too many failed attempts. Please wait a moment and try again.");
+        }
+        // If Firebase rejects with an invalid API key, fall back strictly to verified Neon DB accounts
+        if (code === 'auth/api-key-not-valid' || String(fbError?.message || '').includes('API key not valid')) {
+          if (!dbData) {
+            throw new Error("No account found for this email. Please sign up first.");
+          }
+          const resolvedRole: UserRole = (dbData.role as UserRole) || preferredRole || "patient";
+          const dbUserObj: User = {
+            ...dbData,
+            role: resolvedRole,
+            emailVerified: true,
+          } as unknown as User;
+          await persistSession(dbUserObj);
+          setUser(dbUserObj);
+          return dbUserObj;
+        }
+        // Only throw real error — never auto-create accounts during sign in!
+        if (!dbData) {
+          throw new Error(fbError?.message || "No account found for this email. Please sign up first.");
+        }
+        throw new Error(fbError?.message || "Failed to sign in. Please check your credentials.");
       }
     } finally {
       setLoading(false);
@@ -428,15 +656,31 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({
   // Logout function
   const logout = async () => {
     try {
-      setLoading(true);
+      await clearPersistedSession();
       const auth = getAuthInstance();
-      await signOut(auth);
+      if (auth) {
+        await signOut(auth);
+      }
     } catch (error: any) {
       console.warn("SignOut notice:", error?.message || error);
     } finally {
-      await AsyncStorage.multiRemove(["userRole", "userId", "practitionerId", "patients"]);
       setUser(null);
       setLoading(false);
+    }
+  };
+
+  const refreshUser = async () => {
+    if (!user?.uid) return;
+    try {
+      const response = await fetch(`${API_BASE_URL}/users/${user.uid}`);
+      if (response.ok) {
+        const dbUser = await response.json();
+        const merged = { ...user, ...dbUser } as User;
+        setUser(merged);
+        await persistSession(merged);
+      }
+    } catch (e) {
+      console.warn("Failed to refresh user:", e);
     }
   };
 
@@ -506,6 +750,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({
     resetPassword,
     logout,
     updateUserProfile,
+    refreshUser,
     testLogin,
   };
 

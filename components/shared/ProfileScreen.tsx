@@ -51,7 +51,7 @@ const ProfileScreen: React.FC = () => {
       console.error("Logout error:", error);
     } finally {
       setIsLoading(false);
-      router.replace("/(auth)/SignIn");
+      router.replace("/SignIn");
     }
   };
 

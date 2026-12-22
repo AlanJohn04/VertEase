@@ -1,5 +1,5 @@
-import React, { useState, useEffect } from "react";
-import { View, Text, StyleSheet, ScrollView, TouchableOpacity, ActivityIndicator, Alert, Platform } from "react-native";
+import React, { useState, useEffect, useCallback } from "react";
+import { View, Text, StyleSheet, ScrollView, TouchableOpacity, TextInput, ActivityIndicator, Alert, Platform } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import { useAuth } from "../../api/AuthContext";
 import { StatusBar } from "expo-status-bar";
@@ -8,24 +8,116 @@ import { useRouter, useFocusEffect } from "expo-router";
 import { API_BASE_URL } from "@/api/config";
 import { fetchPatientMLPrediction, MLPredictionResult } from "@/utils/mlPrediction";
 import { Colors, Shadows, BorderRadius, Typography, Spacing } from "../../constants/theme";
+import { NotificationsModal } from "@/components/shared/NotificationsModal";
+import { AppointmentsModal, SyncedAppointment } from "@/components/shared/AppointmentsModal";
 
 export default function PatientHome() {
-  const { user, logout } = useAuth();
+  const { user, logout, refreshUser } = useAuth();
   const router = useRouter();
 
   const [patientData, setPatientData] = useState<any>(null);
   const [mlResult, setMlResult] = useState<MLPredictionResult | null>(null);
   const [loading, setLoading] = useState(true);
+  const [pracSearch, setPracSearch] = useState("");
+  const [pracLookup, setPracLookup] = useState<any | null>(null);
+  const [pracLookupErr, setPracLookupErr] = useState("");
+  const [sendingReq, setSendingReq] = useState(false);
+  const [unreadCount, setUnreadCount] = useState(0);
+  const [appointments, setAppointments] = useState<SyncedAppointment[]>([]);
+  const [showNotifsModal, setShowNotifsModal] = useState(false);
+  const [showApptsModal, setShowApptsModal] = useState(false);
+
+  const loadSyncData = useCallback(async () => {
+    if (!user?.uid) return;
+    try {
+      const [notifRes, apptRes] = await Promise.all([
+        fetch(`${API_BASE_URL}/notifications/${encodeURIComponent(user.uid)}`),
+        fetch(`${API_BASE_URL}/appointments?uid=${encodeURIComponent(user.uid)}&role=patient`),
+      ]);
+      if (notifRes.ok) {
+        const nData = await notifRes.json();
+        setUnreadCount(nData.unreadCount || 0);
+      }
+      if (apptRes.ok) {
+        const aData = await apptRes.json();
+        setAppointments(Array.isArray(aData) ? aData : []);
+      }
+    } catch (err) {
+      console.warn("Error loading patient sync data:", err);
+    }
+  }, [user?.uid]);
 
   useEffect(() => {
     loadPatientData();
-  }, [user]);
+    loadSyncData();
+  }, [user?.uid]);
 
   useFocusEffect(
     React.useCallback(() => {
       loadPatientData();
-    }, [user])
+      loadSyncData();
+      refreshUser();
+    }, [user?.uid])
   );
+
+  const handleSearchPractitioner = async () => {
+    const q = pracSearch.trim();
+    if (!q) {
+      setPracLookup(null);
+      setPracLookupErr("");
+      return;
+    }
+    setPracLookup(null);
+    setPracLookupErr("");
+    try {
+      const res = await fetch(
+        `${API_BASE_URL}/directory/lookup?code=${encodeURIComponent(q)}&role=practitioner`
+      );
+      if (res.ok) {
+        setPracLookup(await res.json());
+      } else {
+        setPracLookupErr(`No practitioner found with ID "${q}".`);
+      }
+    } catch (err) {
+      setPracLookupErr("Failed to search practitioner.");
+    }
+  };
+
+  const handleRequestPractitioner = async (practitionerCode: string) => {
+    if (!user?.uid) return;
+    setSendingReq(true);
+    try {
+      const res = await fetch(`${API_BASE_URL}/links/request`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          fromUid: user.uid,
+          targetCode: practitionerCode,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        if (Platform.OS === "web") window.alert(data.error || "Could not send request.");
+        else Alert.alert("Notice", data.error || "Could not send request.");
+      } else {
+        if (Platform.OS === "web") {
+          window.alert("Request sent to practitioner! You will be notified once approved.");
+        } else {
+          Alert.alert(
+            "Request Sent",
+            "Request sent to practitioner! You will be notified once approved."
+          );
+        }
+        setPracLookup(null);
+        setPracSearch("");
+      }
+    } catch (err) {
+      if (Platform.OS === "web") window.alert("Network error sending request.");
+      else Alert.alert("Error", "Network error sending request.");
+    } finally {
+      setSendingReq(false);
+    }
+  };
 
   const loadPatientData = async () => {
     try {
@@ -55,7 +147,7 @@ export default function PatientHome() {
     } catch (error) { 
       console.error("Logout error:", error); 
     } finally {
-      router.replace("/(auth)/SignIn");
+      router.replace("/SignIn");
     }
   };
 
@@ -70,7 +162,9 @@ export default function PatientHome() {
     }
   };
 
-  const conditionName = mlResult?.finalDiagnosis || patientData?.cause || "Vestibular Evaluation";
+  const conditionName = mlResult?.hasInsufficientData
+    ? "No intake data entered yet"
+    : mlResult?.finalDiagnosis || patientData?.cause || "Awaiting Intake Data";
   const episodeCount = Array.isArray(patientData?.episodes) ? patientData.episodes.length : 0;
   const progressPercent = Math.min(72 + episodeCount * 5, 95);
 
@@ -96,11 +190,31 @@ export default function PatientHome() {
       {/* Header */}
       <View style={styles.header}>
         <View style={styles.headerContent}>
-          <View>
+          <View style={{ flex: 1, marginRight: 8 }}>
             <Text style={styles.greeting}>Good morning,</Text>
             <Text style={styles.userName}>{user?.displayName?.split(" ")[0] || "Patient"}</Text>
+            {user?.patientCode ? (
+              <View style={styles.idPill}>
+                <Text style={styles.idPillText}>ID: {user.patientCode}</Text>
+              </View>
+            ) : null}
           </View>
           <View style={styles.headerActions}>
+            <TouchableOpacity
+              style={styles.notifBtn}
+              onPress={() => setShowNotifsModal(true)}
+              accessibilityLabel="Notifications"
+              testID="patient-notifications-button"
+            >
+              <Ionicons name="notifications-outline" size={20} color={Colors.primaryDark} />
+              {unreadCount > 0 && (
+                <View style={styles.notifBadge}>
+                  <Text style={styles.notifBadgeText}>
+                    {unreadCount > 9 ? "9+" : unreadCount}
+                  </Text>
+                </View>
+              )}
+            </TouchableOpacity>
             <TouchableOpacity
               style={styles.profileBtn}
               onPress={() => router.push("/(patient)/profile" as any)}
@@ -133,6 +247,75 @@ export default function PatientHome() {
       </View>
 
       <View style={styles.content}>
+        {/* Matched Practitioner OR Practitioner Search */}
+        {user?.matchedPractitioner ? (
+          <View style={styles.matchedCard}>
+            <View style={styles.matchedIcon}>
+              <Ionicons name="medkit" size={20} color={Colors.primaryDark} />
+            </View>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.matchedOverline}>ASSIGNED PRACTITIONER (SYNCED)</Text>
+              <Text style={styles.matchedName}>
+                {user.matchedPractitioner.displayName || "Practitioner"}
+              </Text>
+              <Text style={styles.matchedMeta}>
+                ID: {user.matchedPractitioner.practitionerCode || "—"}
+                {user.matchedPractitioner.specialty ? ` • ${user.matchedPractitioner.specialty}` : ""}
+              </Text>
+            </View>
+            <Ionicons name="checkmark-circle" size={22} color={Colors.success} />
+          </View>
+        ) : (
+          <View style={styles.linkSearchCard}>
+            <Text style={styles.linkSearchTitle}>Connect with a Practitioner</Text>
+            <Text style={styles.linkSearchSub}>
+              Enter your practitioner's unique ID (e.g. PRAC-123456) to sync your clinical records.
+            </Text>
+            <View style={styles.pracSearchRow}>
+              <TextInput
+                style={styles.pracSearchInput}
+                placeholder="Enter Practitioner ID..."
+                placeholderTextColor={Colors.textMuted}
+                value={pracSearch}
+                onChangeText={(txt) => {
+                  setPracSearch(txt);
+                  if (!txt.trim()) {
+                    setPracLookup(null);
+                    setPracLookupErr("");
+                  }
+                }}
+                onSubmitEditing={handleSearchPractitioner}
+              />
+              <TouchableOpacity style={styles.pracSearchBtn} onPress={handleSearchPractitioner}>
+                <Text style={styles.pracSearchBtnText}>Find</Text>
+              </TouchableOpacity>
+            </View>
+            {pracLookupErr ? <Text style={styles.lookupErr}>{pracLookupErr}</Text> : null}
+            {pracLookup && (
+              <View style={styles.pracPreview}>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.pracPreviewName}>{pracLookup.displayName}</Text>
+                  <Text style={styles.pracPreviewSub}>
+                    ID: {pracLookup.practitionerCode || pracLookup.uid}
+                    {pracLookup.specialty ? ` • ${pracLookup.specialty}` : ""}
+                  </Text>
+                </View>
+                <TouchableOpacity
+                  style={styles.pracReqBtn}
+                  onPress={() =>
+                    handleRequestPractitioner(pracLookup.practitionerCode || pracLookup.uid)
+                  }
+                  disabled={sendingReq}
+                >
+                  <Text style={styles.pracReqBtnText}>
+                    {sendingReq ? "Sending..." : "Request"}
+                  </Text>
+                </TouchableOpacity>
+              </View>
+            )}
+          </View>
+        )}
+
         {/* Full Medical Details CTA Button */}
         {patientData && (
           <TouchableOpacity
@@ -187,23 +370,74 @@ export default function PatientHome() {
           ))}
         </View>
 
-        {/* Next Checkup */}
-        <View style={styles.checkupBanner}>
-          <View style={styles.checkupIconWrap}>
-            <Ionicons name="calendar" size={20} color={Colors.accent} />
-          </View>
-          <View style={styles.checkupTextWrap}>
-            <Text style={styles.checkupLabel}>Next Checkup</Text>
-            <Text style={styles.checkupDate}>Scheduled with Practitioner</Text>
-          </View>
-          <Ionicons name="chevron-forward" size={18} color={Colors.textMuted} />
-        </View>
+        {/* Next Checkup (Synced) */}
+        {(() => {
+          const nextAppt =
+            appointments.find((a) => a.status === "approved") ||
+            appointments.find((a) => a.status === "pending_patient" || a.status === "pending_practitioner");
+          return (
+            <TouchableOpacity
+              style={styles.checkupBanner}
+              onPress={() => setShowApptsModal(true)}
+              activeOpacity={0.75}
+            >
+              <View style={styles.checkupIconWrap}>
+                <Ionicons name="calendar" size={20} color={Colors.accent} />
+              </View>
+              <View style={styles.checkupTextWrap}>
+                <Text style={styles.checkupLabel}>
+                  {nextAppt
+                    ? nextAppt.status === "approved"
+                      ? "Confirmed Checkup"
+                      : nextAppt.status === "pending_patient"
+                      ? "Action Needed: Practitioner Proposed Time"
+                      : "Pending Practitioner Approval"
+                    : "Upcoming Checkups"}
+                </Text>
+                <Text style={styles.checkupDate}>
+                  {nextAppt
+                    ? `${nextAppt.scheduledDate} • ${nextAppt.scheduledTime}`
+                    : "Tap to schedule or view checkups"}
+                </Text>
+              </View>
+              <Ionicons name="chevron-forward" size={18} color={Colors.textMuted} />
+            </TouchableOpacity>
+          );
+        })()}
 
         {/* Sign Out */}
         <View style={styles.logoutWrap}>
           <Button text="Sign Out" onPress={handleLogout} variant="outlined" />
         </View>
       </View>
+
+      {user?.uid && (
+        <>
+          <NotificationsModal
+            visible={showNotifsModal}
+            onClose={() => setShowNotifsModal(false)}
+            userUid={user.uid}
+            userRole="patient"
+            onActionComplete={() => {
+              refreshUser();
+              loadPatientData();
+              loadSyncData();
+            }}
+            onOpenAppointments={() => setShowApptsModal(true)}
+          />
+          <AppointmentsModal
+            visible={showApptsModal}
+            onClose={() => setShowApptsModal(false)}
+            userUid={user.uid}
+            userRole="patient"
+            matchedPractitionerUid={user.matchedPractitionerUid}
+            onUpdated={() => {
+              loadSyncData();
+              loadPatientData();
+            }}
+          />
+        </>
+      )}
     </ScrollView>
   );
 }
@@ -231,6 +465,163 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: 10,
+  },
+  notifBtn: {
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    backgroundColor: "#F0FDF9",
+    alignItems: "center",
+    justifyContent: "center",
+    borderWidth: 1,
+    borderColor: "#CCFBF1",
+    position: "relative",
+  },
+  notifBadge: {
+    position: "absolute",
+    top: -2,
+    right: -2,
+    minWidth: 18,
+    height: 18,
+    borderRadius: 9,
+    backgroundColor: Colors.danger,
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 4,
+  },
+  notifBadgeText: {
+    color: Colors.white,
+    fontSize: 10,
+    fontWeight: "800",
+  },
+  idPill: {
+    alignSelf: "flex-start",
+    backgroundColor: "#ECFDF5",
+    paddingHorizontal: 10,
+    paddingVertical: 3,
+    borderRadius: 999,
+    marginTop: 4,
+  },
+  idPillText: {
+    fontSize: 11,
+    fontWeight: "700",
+    color: Colors.primaryDark,
+  },
+  matchedCard: {
+    flexDirection: "row",
+    alignItems: "center",
+    backgroundColor: "#F0FDF9",
+    borderWidth: 1,
+    borderColor: "#99F6E4",
+    borderRadius: BorderRadius.xl,
+    padding: Spacing.lg,
+    marginBottom: Spacing.xl,
+    gap: 12,
+  },
+  matchedIcon: {
+    width: 42,
+    height: 42,
+    borderRadius: 21,
+    backgroundColor: "#CCFBF1",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  matchedOverline: {
+    fontSize: 10,
+    fontWeight: "800",
+    color: Colors.primaryDark,
+    letterSpacing: 0.6,
+  },
+  matchedName: {
+    fontSize: 16,
+    fontWeight: "700",
+    color: Colors.textPrimary,
+    marginTop: 2,
+  },
+  matchedMeta: {
+    fontSize: 12,
+    color: Colors.textSecondary,
+    marginTop: 2,
+  },
+  linkSearchCard: {
+    backgroundColor: Colors.white,
+    borderRadius: BorderRadius.xl,
+    padding: Spacing.lg,
+    marginBottom: Spacing.xl,
+    ...Shadows.sm,
+  },
+  linkSearchTitle: {
+    fontSize: 15,
+    fontWeight: "700",
+    color: Colors.textPrimary,
+  },
+  linkSearchSub: {
+    fontSize: 12,
+    color: Colors.textMuted,
+    marginTop: 2,
+    marginBottom: 10,
+  },
+  pracSearchRow: {
+    flexDirection: "row",
+    gap: 8,
+  },
+  pracSearchInput: {
+    flex: 1,
+    backgroundColor: Colors.surfaceElevated,
+    borderRadius: BorderRadius.md,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    fontSize: 14,
+    color: Colors.textPrimary,
+    borderWidth: 1,
+    borderColor: Colors.borderLight,
+  },
+  pracSearchBtn: {
+    backgroundColor: Colors.primary,
+    borderRadius: BorderRadius.md,
+    paddingHorizontal: 16,
+    justifyContent: "center",
+  },
+  pracSearchBtnText: {
+    color: Colors.white,
+    fontWeight: "700",
+    fontSize: 13,
+  },
+  lookupErr: {
+    color: Colors.danger,
+    fontSize: 12,
+    marginTop: 6,
+  },
+  pracPreview: {
+    flexDirection: "row",
+    alignItems: "center",
+    backgroundColor: "#F0FDF9",
+    borderRadius: BorderRadius.md,
+    padding: 10,
+    marginTop: 10,
+    borderWidth: 1,
+    borderColor: "#99F6E4",
+    gap: 8,
+  },
+  pracPreviewName: {
+    fontSize: 14,
+    fontWeight: "700",
+    color: Colors.textPrimary,
+  },
+  pracPreviewSub: {
+    fontSize: 12,
+    color: Colors.textSecondary,
+  },
+  pracReqBtn: {
+    backgroundColor: Colors.primaryDark,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderRadius: BorderRadius.md,
+  },
+  pracReqBtnText: {
+    color: Colors.white,
+    fontWeight: "700",
+    fontSize: 12,
   },
   logoutBtn: {
     width: 44,

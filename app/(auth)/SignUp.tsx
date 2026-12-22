@@ -28,6 +28,8 @@ export default function SignUp() {
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [specialty, setSpecialty] = useState("");
+  const [age, setAge] = useState("");
+  const [sex, setSex] = useState<"Male" | "Female" | "Other" | "">("");
   const [profileImage, setProfileImage] = useState<string | null>(null);
   const [imageFile, setImageFile] = useState<ImagePicker.ImagePickerAsset | null>(null);
   const [isLoading, setIsLoading] = useState(false);
@@ -64,6 +66,21 @@ export default function SignUp() {
     if (!phoneNumber.trim()) { setError("Please enter your phone number"); return false; }
     const rawDigits = phoneNumber.replace(/\D/g, "");
     if (rawDigits.length < 10) { setError("Please enter a valid phone number (at least 10 digits)"); return false; }
+    if (userRole === "patient") {
+      if (!age.trim() || isNaN(Number(age.trim())) || Number(age.trim()) <= 0) {
+        setError("Please enter a valid age");
+        return false;
+      }
+      if (!sex) {
+        setError("Please select your sex");
+        return false;
+      }
+    } else {
+      if (!specialty.trim()) {
+        setError("Please enter your medical specialty");
+        return false;
+      }
+    }
     if (!password) { setError("Please enter a password"); return false; }
     if (password.length < 6) { setError("Password must be at least 6 characters"); return false; }
     if (password !== confirmPassword) { setError("Passwords do not match"); return false; }
@@ -77,20 +94,49 @@ export default function SignUp() {
     setIsLoading(true);
     setError("");
     try {
-      await signUp(email.trim().toLowerCase(), password, fullName, userRole, "", phoneNumber.trim());
+      const createdUser = await signUp(
+        email.trim().toLowerCase(),
+        password,
+        fullName.trim(),
+        userRole,
+        "",
+        phoneNumber.trim(),
+        {
+          specialty: userRole === "practitioner" ? specialty.trim() : undefined,
+          age: userRole === "patient" ? age.trim() : undefined,
+          sex: userRole === "patient" ? sex : undefined,
+        }
+      );
       let imageUrl = "";
       const auth = getAuthInstance();
-      const currentUser = auth.currentUser;
+      const currentUser = auth?.currentUser;
       if (profileImage && currentUser?.uid) {
         imageUrl = await uploadImageToFirebase(profileImage, currentUser.uid);
         await updateUserProfile(undefined, imageUrl);
       }
-      Alert.alert("Account Created", `Your ${userRole} account has been created successfully!`, [
-        { 
-          text: "OK", 
-          onPress: () => router.replace(userRole === "patient" ? "/(patient)/PatientHome" : "/(tabs)/Home") 
-        },
-      ]);
+      const generatedId =
+        userRole === "patient"
+          ? createdUser?.patientCode
+          : createdUser?.practitionerCode;
+      const targetRoute =
+        userRole === "patient" ? "/(patient)/PatientHome" : "/(tabs)/Home";
+
+      if (Platform.OS === "web") {
+        window.alert(
+          `Your ${userRole} account has been created!\n${
+            generatedId ? `Your unique ${userRole === "patient" ? "Patient ID" : "Practitioner ID"}: ${generatedId}` : ""
+          }`
+        );
+        router.replace(targetRoute);
+      } else {
+        Alert.alert(
+          "Account Created",
+          `Your ${userRole} account has been created successfully!${
+            generatedId ? `\n\nYour ${userRole === "patient" ? "Patient ID" : "Practitioner ID"}: ${generatedId}` : ""
+          }`,
+          [{ text: "Continue", onPress: () => router.replace(targetRoute) }]
+        );
+      }
     } catch (error: any) {
       setError(error.message || "Failed to create account");
     } finally {
@@ -286,15 +332,67 @@ export default function SignUp() {
             </View>
           ))}
 
-          {!isPatient && (
+          {isPatient ? (
+            <>
+              <View style={styles.inputGroup}>
+                <Text style={styles.label}>Age</Text>
+                <View style={styles.inputWrap}>
+                  <Ionicons name="calendar-outline" size={18} color={Colors.textMuted} style={styles.inputIcon} />
+                  <TextInput
+                    style={styles.input}
+                    placeholder="e.g. 34"
+                    placeholderTextColor={Colors.textMuted}
+                    value={age}
+                    onChangeText={setAge}
+                    keyboardType="numeric"
+                    maxLength={3}
+                    editable={!isLoading}
+                  />
+                </View>
+              </View>
+
+              <View style={styles.inputGroup}>
+                <Text style={styles.label}>Sex</Text>
+                <View style={{ flexDirection: "row", gap: 8 }}>
+                  {(["Male", "Female", "Other"] as const).map((opt) => {
+                    const selected = sex === opt;
+                    return (
+                      <TouchableOpacity
+                        key={opt}
+                        onPress={() => setSex(opt)}
+                        activeOpacity={0.8}
+                        style={{
+                          flex: 1,
+                          paddingVertical: 12,
+                          borderRadius: BorderRadius.lg,
+                          borderWidth: 1,
+                          borderColor: selected ? Colors.primary : Colors.border,
+                          backgroundColor: selected ? "#ECFDF5" : Colors.white,
+                          alignItems: "center",
+                        }}
+                      >
+                        <Text
+                          style={{
+                            fontWeight: "600",
+                            color: selected ? Colors.primaryDark : Colors.textSecondary,
+                          }}
+                        >
+                          {opt}
+                        </Text>
+                      </TouchableOpacity>
+                    );
+                  })}
+                </View>
+              </View>
+            </>
+          ) : (
             <View style={styles.inputGroup}>
-              <Text style={[styles.label, { marginBottom: Spacing.sm }]}>If you are a Medical Practitioner</Text>
-              <Text style={styles.label}>Please enter your specialty</Text>
+              <Text style={styles.label}>Medical Specialty (Required)</Text>
               <View style={styles.inputWrap}>
                 <Ionicons name="medkit-outline" size={18} color={Colors.textMuted} style={styles.inputIcon} />
                 <TextInput
                   style={styles.input}
-                  placeholder="e.g. Neurologist"
+                  placeholder="e.g. Neurologist / ENT / Vestibular Specialist"
                   placeholderTextColor={Colors.textMuted}
                   value={specialty}
                   onChangeText={setSpecialty}

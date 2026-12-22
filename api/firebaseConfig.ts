@@ -3,8 +3,14 @@ import { initializeAuth, getAuth, getReactNativePersistence } from "firebase/aut
 import { getFirestore } from "firebase/firestore";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 
+const rawFirebaseApiKey = process.env.EXPO_PUBLIC_FIREBASE_API_KEY || "";
+export const hasValidFirebaseApiKey =
+  rawFirebaseApiKey.trim().length > 10 &&
+  !rawFirebaseApiKey.includes("DummyKey") &&
+  !rawFirebaseApiKey.includes("YOUR_");
+
 const firebaseConfig = {
-  apiKey: process.env.EXPO_PUBLIC_FIREBASE_API_KEY || "AIzaSyDummyKeyForDevTesting12345678",
+  apiKey: hasValidFirebaseApiKey ? rawFirebaseApiKey : "",
   authDomain: "vertease.firebaseapp.com",
   databaseURL: "https://vertease-default-rtdb.firebaseio.com",
   projectId: "vertease",
@@ -14,10 +20,12 @@ const firebaseConfig = {
   measurementId: "G-WRV2BN9RS7",
 };
 
-// Initialize Firebase app safely
-let app: any;
+// Initialize Firebase app safely only when a valid API key is configured
+let app: any = null;
 try {
-  app = getApps().length === 0 ? initializeApp(firebaseConfig) : getApp();
+  if (hasValidFirebaseApiKey) {
+    app = getApps().length === 0 ? initializeApp(firebaseConfig) : getApp();
+  }
 } catch (e) {
   console.warn("Firebase app init warning:", e);
 }

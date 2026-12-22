@@ -290,7 +290,50 @@ const AddPatient: React.FC = () => {
     }));
   };
 
-  const nextStep = () => {
+  const nextStep = async () => {
+    if (step === 1 && !isEditing) {
+      const nameTrim = formData.name.trim();
+      const emailTrim = formData.email.trim().toLowerCase();
+      const ageTrim = String(formData.age || "").trim();
+      const sexTrim = formData.sex.trim();
+
+      if (nameTrim && emailTrim && ageTrim && sexTrim) {
+        try {
+          const checkRes = await fetch(`${API_BASE_URL}/patients/check-existing`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              name: nameTrim,
+              email: emailTrim,
+              age: ageTrim,
+              sex: sexTrim,
+            }),
+          });
+          if (checkRes.ok) {
+            const checkData = await checkRes.json();
+            if (checkData?.match && checkData?.patient?.id) {
+              const targetId = checkData.patient.id;
+              if (Platform.OS === "web") {
+                window.alert(
+                  `Existing patient found (${checkData.patient.name}, ID: ${targetId}). Redirecting to their record.`
+                );
+                router.push(`/PatientDetail/${targetId}`);
+              } else {
+                Alert.alert(
+                  "Existing Patient Found",
+                  `A matching record for ${checkData.patient.name} (ID: ${targetId}) already exists. Opening their record.`,
+                  [{ text: "Open Record", onPress: () => router.push(`/PatientDetail/${targetId}`) }]
+                );
+              }
+              return;
+            }
+          }
+        } catch (err) {
+          console.warn("Duplicate patient check failed; proceeding with new intake:", err);
+        }
+      }
+    }
+
     if (step === 3) {
       if (!formData.isTrueVertigo) {
         Alert.alert(
@@ -481,6 +524,16 @@ const AddPatient: React.FC = () => {
                 value={formData.name}
                 placeholder="Enter patient name"
                 onChangeText={(text) => handleInputChange("name", text)}
+              />
+
+              <Text style={styles.label}>Email ID</Text>
+              <TextInput
+                style={styles.input}
+                value={formData.email}
+                placeholder="Enter patient email address"
+                keyboardType="email-address"
+                autoCapitalize="none"
+                onChangeText={(text) => handleInputChange("email", text)}
               />
 
               <View style={styles.rowContainer}>

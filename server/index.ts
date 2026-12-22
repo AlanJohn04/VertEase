@@ -1,8 +1,8 @@
 import express from 'express';
 import cors from 'cors';
-import { db } from './db';
-import { users, patients, conversations } from '../db/schema';
-import { eq } from 'drizzle-orm';
+import { db, ensureDatabaseSchema } from './db';
+import { users, patients, conversations, linkRequests, appointments, notifications } from '../db/schema';
+import { eq, and, or, desc } from 'drizzle-orm';
 import * as ort from 'onnxruntime-node';
 import path from 'path';
 import { canRequestOtp, generateAndStoreOtp, sendOtpEmail, verifyStoredOtp } from './email';
@@ -173,12 +173,101 @@ app.post('/api/auth/verify-otp', async (req, res) => {
     }
 });
 
+// --- CODE GENERATION & SYNC HELPERS ---
+
+async function generateUniqueRoleCode(role: 'patient' | 'practitioner'): Promise<string> {
+    const prefix = role === 'patient' ? 'PAT' : 'PRAC';
+    for (let attempt = 0; attempt < 15; attempt++) {
+        const rand = Math.floor(100000 + Math.random() * 900000);
+        const code = `${prefix}-${rand}`;
+        const existing = role === 'patient'
+            ? await db.select().from(users).where(eq(users.patientCode, code))
+            : await db.select().from(users).where(eq(users.practitionerCode, code));
+        if (existing.length === 0) return code;
+    }
+    return `${prefix}-${Date.now().toString().slice(-6)}`;
+}
+
+async function syncPatientRecordsToPractitioner(patientUser: typeof users.$inferSelect, practitionerUid: string) {
+    const allPatients = await db.select().from(patients);
+    const matchingRecords = allPatients.filter((p) => {
+        const emailMatch = (p.medicalData as any)?.email &&
+            String((p.medicalData as any).email).toLowerCase() === patientUser.email.toLowerCase();
+        const codeMatch = patientUser.patientCode && p.id.toLowerCase() === patientUser.patientCode.toLowerCase();
+        const uidMatch = p.patientUid === patientUser.uid || p.id === patientUser.uid;
+        return Boolean(uidMatch || codeMatch || emailMatch);
+    });
+
+    if (matchingRecords.length === 0) {
+        const recordId = patientUser.patientCode || patientUser.uid;
+        await db.insert(patients).values({
+            id: recordId,
+            practitionerId: practitionerUid,
+            patientUid: patientUser.uid,
+            name: patientUser.displayName || patientUser.email.split('@')[0],
+            age: patientUser.age || null,
+            sex: patientUser.sex || 'Not Specified',
+            cause: '',
+            medicalData: {
+                email: patientUser.email,
+                phoneNumber: patientUser.phoneNumber || null,
+                patientCode: patientUser.patientCode || recordId,
+                episodes: [],
+                checkups: [],
+            },
+        }).onConflictDoUpdate({
+            target: [patients.id],
+            set: {
+                practitionerId: practitionerUid,
+                patientUid: patientUser.uid,
+                updatedAt: new Date(),
+            },
+        });
+    } else {
+        for (const rec of matchingRecords) {
+            const currentMed = (rec.medicalData as Record<string, any>) || {};
+            await db.update(patients)
+                .set({
+                    practitionerId: practitionerUid,
+                    patientUid: patientUser.uid,
+                    medicalData: {
+                        ...currentMed,
+                        email: currentMed.email || patientUser.email,
+                        phoneNumber: currentMed.phoneNumber || patientUser.phoneNumber || null,
+                        patientCode: currentMed.patientCode || patientUser.patientCode,
+                    },
+                    updatedAt: new Date(),
+                })
+                .where(eq(patients.id, rec.id));
+        }
+    }
+}
+
+async function enrichUserWithMatchedInfo(userRow: typeof users.$inferSelect) {
+    let matchedPractitioner: any = null;
+    if (userRow.role === 'patient' && userRow.matchedPractitionerUid) {
+        const [prac] = await db.select().from(users).where(eq(users.uid, userRow.matchedPractitionerUid));
+        if (prac) {
+            matchedPractitioner = {
+                uid: prac.uid,
+                displayName: prac.displayName,
+                email: prac.email,
+                phoneNumber: prac.phoneNumber,
+                practitionerCode: prac.practitionerCode,
+                specialty: prac.specialty,
+                photoURL: prac.photoURL,
+            };
+        }
+    }
+    return { ...userRow, matchedPractitioner };
+}
+
 // --- USERS ---
 
 // Sync/Create User (Call this after Firebase Auth signup or login)
 app.post('/api/users', async (req, res) => {
     try {
-        const { uid, email, displayName, role, photoURL } = req.body;
+        const { uid, email, displayName, role, photoURL, phoneNumber, specialty, age, sex } = req.body;
         const normalizedEmail = email ? email.trim().toLowerCase() : '';
 
         // Check if user already exists by uid OR email
@@ -190,24 +279,67 @@ app.post('/api/users', async (req, res) => {
         const existing = existingByUid.length > 0 ? existingByUid : existingByEmail;
 
         if (existing.length > 0) {
-            const targetUid = existing[0].uid;
-            const finalRole = role || existing[0].role || 'practitioner';
+            const targetUser = existing[0];
+            const finalRole = role || targetUser.role || 'practitioner';
+            let patientCode = targetUser.patientCode;
+            let practitionerCode = targetUser.practitionerCode;
+
+            if (finalRole === 'patient' && !patientCode) {
+                patientCode = await generateUniqueRoleCode('patient');
+            }
+            if (finalRole === 'practitioner' && !practitionerCode) {
+                practitionerCode = await generateUniqueRoleCode('practitioner');
+            }
+
             const [updated] = await db.update(users)
                 .set({
-                    email: normalizedEmail || existing[0].email,
-                    displayName: displayName || existing[0].displayName,
+                    email: normalizedEmail || targetUser.email,
+                    displayName: displayName || targetUser.displayName,
                     role: finalRole,
-                    photoURL: photoURL !== undefined ? photoURL : existing[0].photoURL,
+                    photoURL: photoURL !== undefined ? photoURL : targetUser.photoURL,
+                    phoneNumber: phoneNumber !== undefined && phoneNumber !== null ? phoneNumber : targetUser.phoneNumber,
+                    specialty: specialty !== undefined && specialty !== null ? specialty : targetUser.specialty,
+                    age: age !== undefined && age !== null ? String(age) : targetUser.age,
+                    sex: sex !== undefined && sex !== null ? sex : targetUser.sex,
+                    patientCode,
+                    practitionerCode,
                     updatedAt: new Date()
                 })
-                .where(eq(users.uid, targetUid))
+                .where(eq(users.uid, targetUser.uid))
                 .returning();
-            return res.json(updated);
+
+            if (finalRole === 'patient') {
+                await syncPatientRecordsToPractitioner(updated, updated.matchedPractitionerUid || 'unassigned');
+            }
+
+            return res.json(await enrichUserWithMatchedInfo(updated));
         } else {
+            const finalRole: 'patient' | 'practitioner' = role === 'patient' ? 'patient' : 'practitioner';
+            const patientCode = finalRole === 'patient' ? await generateUniqueRoleCode('patient') : null;
+            const practitionerCode = finalRole === 'practitioner' ? await generateUniqueRoleCode('practitioner') : null;
+
             const [inserted] = await db.insert(users)
-                .values({ uid, email: normalizedEmail, displayName, role: role || 'practitioner', photoURL })
+                .values({
+                    uid,
+                    email: normalizedEmail,
+                    displayName,
+                    role: finalRole,
+                    photoURL: photoURL || null,
+                    phoneNumber: phoneNumber || null,
+                    patientCode,
+                    practitionerCode,
+                    specialty: specialty || null,
+                    age: age ? String(age) : null,
+                    sex: sex || null,
+                    matchedPractitionerUid: null,
+                })
                 .returning();
-            return res.json(inserted);
+
+            if (finalRole === 'patient') {
+                await syncPatientRecordsToPractitioner(inserted, 'unassigned');
+            }
+
+            return res.json(await enrichUserWithMatchedInfo(inserted));
         }
     } catch (error) {
         console.error('Error creating user:', error);
@@ -221,7 +353,7 @@ app.get('/api/users/:uid', async (req, res) => {
         const { uid } = req.params;
         const [user] = await db.select().from(users).where(eq(users.uid, uid));
         if (!user) return res.status(404).json({ error: 'User not found' });
-        res.json(user);
+        res.json(await enrichUserWithMatchedInfo(user));
     } catch (error) {
         console.error('Error fetching user:', error);
         res.status(500).json({ error: 'Failed to fetch user', message: String(error) });
@@ -235,7 +367,7 @@ app.get('/api/users/by-email/:email', async (req, res) => {
         const normalized = decodeURIComponent(email).trim().toLowerCase();
         const [user] = await db.select().from(users).where(eq(users.email, normalized));
         if (!user) return res.status(404).json({ error: 'User not found' });
-        res.json(user);
+        res.json(await enrichUserWithMatchedInfo(user));
     } catch (error) {
         console.error('Error fetching user by email:', error);
         res.status(500).json({ error: 'Failed to fetch user by email', message: String(error) });
@@ -243,6 +375,73 @@ app.get('/api/users/by-email/:email', async (req, res) => {
 });
 
 // --- PATIENTS ---
+
+// Check if an existing patient matches name, email, age, and sex
+app.post('/api/patients/check-existing', async (req, res) => {
+    try {
+        const name = String(req.body?.name || '').trim().toLowerCase();
+        const email = String(req.body?.email || '').trim().toLowerCase();
+        const age = String(req.body?.age || '').trim();
+        const sex = String(req.body?.sex || '').trim().toLowerCase();
+
+        if (!name || !email || !age || !sex) {
+            return res.json({ match: false });
+        }
+
+        const allPatients = await db.select().from(patients);
+        const match = allPatients.find((p) => {
+            const pName = String(p.name || '').trim().toLowerCase();
+            const pEmail = String((p.medicalData as any)?.email || '').trim().toLowerCase();
+            const pAge = String(p.age || '').trim();
+            const pSex = String(p.sex || '').trim().toLowerCase();
+            return pName === name && pEmail === email && pAge === age && pSex === sex;
+        });
+
+        if (match) {
+            return res.json({
+                match: true,
+                patient: {
+                    id: match.id,
+                    name: match.name,
+                    email: (match.medicalData as any)?.email || email,
+                    age: match.age,
+                    sex: match.sex,
+                    practitionerId: match.practitionerId,
+                },
+            });
+        }
+
+        // Also check users table for a matching patient account if no patients record matched yet
+        const allUsers = await db.select().from(users);
+        const matchedUser = allUsers.find((u) => {
+            if (u.role !== 'patient') return false;
+            const uName = String(u.displayName || '').trim().toLowerCase();
+            const uEmail = String(u.email || '').trim().toLowerCase();
+            const uAge = String(u.age || '').trim();
+            const uSex = String(u.sex || '').trim().toLowerCase();
+            return uName === name && uEmail === email && uAge === age && uSex === sex;
+        });
+
+        if (matchedUser) {
+            const targetId = matchedUser.patientCode || matchedUser.uid;
+            return res.json({
+                match: true,
+                patient: {
+                    id: targetId,
+                    name: matchedUser.displayName,
+                    email: matchedUser.email,
+                    age: matchedUser.age,
+                    sex: matchedUser.sex,
+                },
+            });
+        }
+
+        res.json({ match: false });
+    } catch (error) {
+        console.error('Error checking existing patient:', error);
+        res.status(500).json({ error: 'Failed to check existing patient', message: String(error) });
+    }
+});
 
 // Create Patient
 app.post('/api/patients', async (req, res) => {
@@ -341,9 +540,7 @@ app.get('/api/patients', async (req, res) => {
 
         if (practitionerId) {
             const list = allPatients.filter(p => p.practitionerId === String(practitionerId));
-            if (list.length > 0) {
-                return res.json(list);
-            }
+            return res.json(list);
         }
 
         res.json(allPatients);
@@ -391,44 +588,48 @@ app.get('/api/patients-lookup/me', async (req, res) => {
         const { uid, email, name } = req.query;
         const allPatients = await db.select().from(patients);
 
-        let match = allPatients.find(p => 
-            (uid && p.id === String(uid)) ||
-            (email && (p.medicalData as any)?.email === String(email)) ||
-            (email && p.cause && String(email).toLowerCase() === String((p.medicalData as any)?.email || '').toLowerCase()) ||
-            (name && p.name.toLowerCase() === String(name).toLowerCase())
-        );
-
-        if (!match && allPatients.length > 0) {
-            // Check if patient matches email or name in any field
-            match = allPatients.find(p => 
-                (email && String(email).toLowerCase().includes(p.name.toLowerCase())) ||
-                (name && p.name.toLowerCase().includes(String(name).toLowerCase()))
-            ) || allPatients[0];
+        let userRow: typeof users.$inferSelect | undefined;
+        if (uid) {
+            const found = await db.select().from(users).where(eq(users.uid, String(uid)));
+            userRow = found[0];
+        } else if (email) {
+            const found = await db.select().from(users).where(eq(users.email, String(email).trim().toLowerCase()));
+            userRow = found[0];
         }
 
-        if (!match) {
-            // Auto-initialize a patient record in Neon DB for this patient user
-            const newPatientId = uid ? String(uid) : `PT${Math.floor(Date.now() / 1000)}`;
-            const patientName = name ? String(name) : 'Dev Patient';
-            const patientEmail = email ? String(email) : 'devtest@vertease.com';
+        let match = allPatients.find(p =>
+            (uid && (p.patientUid === String(uid) || p.id === String(uid))) ||
+            (userRow?.patientCode && p.id.toLowerCase() === userRow.patientCode.toLowerCase()) ||
+            (email && (p.medicalData as any)?.email &&
+                String((p.medicalData as any).email).toLowerCase() === String(email).trim().toLowerCase()) ||
+            (name && p.name.toLowerCase() === String(name).trim().toLowerCase())
+        );
 
-            console.log(`Auto-initializing patient record ${newPatientId} for ${patientName}`);
+        if (!match) {
+            const newPatientId = userRow?.patientCode || (uid ? String(uid) : `PAT-${Math.floor(100000 + Math.random() * 900000)}`);
+            const patientName = userRow?.displayName || (name ? String(name) : 'Patient');
+            const patientEmail = userRow?.email || (email ? String(email) : '');
 
             const [created] = await db.insert(patients).values({
                 id: newPatientId,
-                practitionerId: 'unknown',
+                practitionerId: userRow?.matchedPractitionerUid || 'unassigned',
+                patientUid: userRow?.uid || (uid ? String(uid) : null),
                 name: patientName,
-                age: '45',
-                sex: 'Female',
-                cause: 'Benign Paroxysmal Positional Vertigo (BPPV)',
+                age: userRow?.age || null,
+                sex: userRow?.sex || 'Not Specified',
+                cause: '',
                 medicalData: {
                     email: patientEmail,
-                    vertigoSensation: 'Spinning',
-                    onset: 'Sudden',
-                    episodicOrPersistent: 'Episodic',
-                    triggers: ['Head movements'],
-                    symptoms: ['Nausea', 'Loss of balance'],
-                    episodes: []
+                    phoneNumber: userRow?.phoneNumber || null,
+                    patientCode: newPatientId,
+                    episodes: [],
+                    checkups: [],
+                }
+            }).onConflictDoUpdate({
+                target: [patients.id],
+                set: {
+                    patientUid: userRow?.uid || (uid ? String(uid) : null),
+                    updatedAt: new Date(),
                 }
             }).returning();
 
@@ -763,7 +964,572 @@ app.post('/api/predict', async (req, res) => {
     }
 });
 
-app.listen(PORT, '0.0.0.0', () => {
+// --- DIRECTORY, TWO-WAY LINKING, NOTIFICATIONS & APPOINTMENTS SYNC ---
+
+// Search a patient by patientCode or a practitioner by practitionerCode
+app.get('/api/directory/lookup', async (req, res) => {
+    try {
+        const code = String(req.query.code || '').trim().toUpperCase();
+        const targetRole = req.query.role ? String(req.query.role) : undefined;
+        if (!code) {
+            return res.status(400).json({ error: 'ID code is required' });
+        }
+
+        const allUsers = await db.select().from(users);
+        const targetUser = allUsers.find((u) => {
+            if (targetRole && u.role !== targetRole) return false;
+            const pMatch = u.patientCode && u.patientCode.toUpperCase() === code;
+            const dMatch = u.practitionerCode && u.practitionerCode.toUpperCase() === code;
+            const uidMatch = u.uid.toUpperCase() === code;
+            return Boolean(pMatch || dMatch || uidMatch);
+        });
+
+        if (!targetUser) {
+            return res.status(404).json({ error: 'No account found with that ID' });
+        }
+
+        let summary: Record<string, any> = {
+            uid: targetUser.uid,
+            displayName: targetUser.displayName || 'Unnamed',
+            email: targetUser.email,
+            phoneNumber: targetUser.phoneNumber || null,
+            role: targetUser.role,
+            photoURL: targetUser.photoURL || null,
+            patientCode: targetUser.patientCode || null,
+            practitionerCode: targetUser.practitionerCode || null,
+            specialty: targetUser.specialty || null,
+            age: targetUser.age || null,
+            sex: targetUser.sex || null,
+            matchedPractitionerUid: targetUser.matchedPractitionerUid || null,
+        };
+
+        if (targetUser.role === 'patient') {
+            const allPatients = await db.select().from(patients);
+            const patientRec = allPatients.find(
+                (p) =>
+                    p.patientUid === targetUser.uid ||
+                    (targetUser.patientCode && p.id.toUpperCase() === targetUser.patientCode.toUpperCase())
+            );
+            if (patientRec) {
+                summary.cause = patientRec.cause || '';
+                summary.age = patientRec.age || summary.age;
+                summary.sex = patientRec.sex || summary.sex;
+                summary.patientRecordId = patientRec.id;
+            }
+        }
+
+        res.json(summary);
+    } catch (error) {
+        console.error('Error in directory lookup:', error);
+        res.status(500).json({ error: 'Lookup failed', message: String(error) });
+    }
+});
+
+// Send a link request (patient -> practitioner OR practitioner -> patient)
+app.post('/api/links/request', async (req, res) => {
+    try {
+        const { fromUid, targetCode, message } = req.body;
+        if (!fromUid || !targetCode) {
+            return res.status(400).json({ error: 'fromUid and targetCode are required' });
+        }
+
+        const [fromUser] = await db.select().from(users).where(eq(users.uid, String(fromUid)));
+        if (!fromUser) {
+            return res.status(404).json({ error: 'Requester account not found' });
+        }
+
+        const normalizedCode = String(targetCode).trim().toUpperCase();
+        const allUsers = await db.select().from(users);
+        const toUser = allUsers.find(
+            (u) =>
+                (u.patientCode && u.patientCode.toUpperCase() === normalizedCode) ||
+                (u.practitionerCode && u.practitionerCode.toUpperCase() === normalizedCode) ||
+                u.uid.toUpperCase() === normalizedCode
+        );
+
+        if (!toUser) {
+            return res.status(404).json({ error: `No user found for ID "${targetCode}"` });
+        }
+        if (toUser.uid === fromUser.uid) {
+            return res.status(400).json({ error: 'You cannot send a request to yourself' });
+        }
+        if (fromUser.role === toUser.role) {
+            return res.status(400).json({
+                error: `Both accounts are ${fromUser.role}s. A patient can only link with a practitioner.`,
+            });
+        }
+
+        const patientUser = fromUser.role === 'patient' ? fromUser : toUser;
+        const practitionerUser = fromUser.role === 'practitioner' ? fromUser : toUser;
+
+        // Enforce: a patient can have ONLY ONE practitioner
+        if (patientUser.matchedPractitionerUid) {
+            if (patientUser.matchedPractitionerUid === practitionerUser.uid) {
+                return res.status(409).json({ error: 'Already linked together.' });
+            }
+            return res.status(409).json({
+                error: 'This patient is already matched with a practitioner. A patient can only have one practitioner.',
+            });
+        }
+
+        // Check for existing pending request between the same pair
+        const existingReqs = await db
+            .select()
+            .from(linkRequests)
+            .where(
+                and(
+                    eq(linkRequests.patientUid, patientUser.uid),
+                    eq(linkRequests.practitionerUid, practitionerUser.uid),
+                    eq(linkRequests.status, 'pending')
+                )
+            );
+        if (existingReqs.length > 0) {
+            return res.status(409).json({ error: 'A pending request already exists between you.' });
+        }
+
+        const reqId = `REQ-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+        const [createdReq] = await db
+            .insert(linkRequests)
+            .values({
+                id: reqId,
+                fromUid: fromUser.uid,
+                fromRole: fromUser.role || 'patient',
+                toUid: toUser.uid,
+                toRole: toUser.role || 'practitioner',
+                patientUid: patientUser.uid,
+                practitionerUid: practitionerUser.uid,
+                status: 'pending',
+                message: message || null,
+            })
+            .returning();
+
+        // Build rich metadata so recipient can review details before approving
+        let patientCause = '';
+        if (fromUser.role === 'patient') {
+            const allPatients = await db.select().from(patients);
+            const pRec = allPatients.find(
+                (p) => p.patientUid === fromUser.uid || p.id === fromUser.patientCode
+            );
+            patientCause = pRec?.cause || '';
+        }
+
+        const actorCode =
+            fromUser.role === 'patient' ? fromUser.patientCode : fromUser.practitionerCode;
+        const notifId = `NOTIF-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+
+        await db.insert(notifications).values({
+            id: notifId,
+            userUid: toUser.uid,
+            type: 'link_request',
+            title:
+                fromUser.role === 'patient'
+                    ? 'New Patient Link Request'
+                    : 'New Practitioner Link Request',
+            body:
+                fromUser.role === 'patient'
+                    ? `${fromUser.displayName || 'A patient'} (${actorCode || 'Patient'}) wants to connect with you as their practitioner.`
+                    : `Dr. ${fromUser.displayName || 'Practitioner'} (${actorCode || 'Practitioner'}) wants to add you as their patient.`,
+            relatedId: reqId,
+            actorUid: fromUser.uid,
+            actorName: fromUser.displayName || fromUser.email,
+            actorCode: actorCode || null,
+            metadata: {
+                requestId: reqId,
+                fromRole: fromUser.role,
+                fromUid: fromUser.uid,
+                displayName: fromUser.displayName,
+                email: fromUser.email,
+                phoneNumber: fromUser.phoneNumber,
+                age: fromUser.age,
+                sex: fromUser.sex,
+                specialty: fromUser.specialty,
+                cause: patientCause,
+                patientCode: fromUser.patientCode,
+                practitionerCode: fromUser.practitionerCode,
+            },
+            isRead: false,
+        });
+
+        res.json({ success: true, request: createdReq });
+    } catch (error) {
+        console.error('Error creating link request:', error);
+        res.status(500).json({ error: 'Failed to send link request', message: String(error) });
+    }
+});
+
+// Approve or Reject a link request
+app.post('/api/links/respond', async (req, res) => {
+    try {
+        const { requestId, responderUid, action } = req.body;
+        if (!requestId || !responderUid || !['approve', 'reject'].includes(action)) {
+            return res.status(400).json({ error: 'requestId, responderUid, and action (approve/reject) are required' });
+        }
+
+        const [linkReq] = await db.select().from(linkRequests).where(eq(linkRequests.id, String(requestId)));
+        if (!linkReq) {
+            return res.status(404).json({ error: 'Link request not found' });
+        }
+        if (linkReq.toUid !== String(responderUid)) {
+            return res.status(403).json({ error: 'Only the recipient can respond to this request' });
+        }
+        if (linkReq.status !== 'pending') {
+            return res.status(409).json({ error: `Request has already been ${linkReq.status}` });
+        }
+
+        const [patientUser] = await db.select().from(users).where(eq(users.uid, linkReq.patientUid));
+        const [practitionerUser] = await db.select().from(users).where(eq(users.uid, linkReq.practitionerUid));
+        if (!patientUser || !practitionerUser) {
+            return res.status(404).json({ error: 'Linked user accounts not found' });
+        }
+
+        if (action === 'approve') {
+            // Re-verify single-practitioner rule
+            if (patientUser.matchedPractitionerUid && patientUser.matchedPractitionerUid !== practitionerUser.uid) {
+                return res.status(409).json({
+                    error: 'Patient is already matched with another practitioner. A patient can only have one practitioner.',
+                });
+            }
+
+            await db.update(linkRequests)
+                .set({ status: 'approved', updatedAt: new Date() })
+                .where(eq(linkRequests.id, linkReq.id));
+
+            // Map patient -> practitioner in users table
+            await db.update(users)
+                .set({ matchedPractitionerUid: practitionerUser.uid, updatedAt: new Date() })
+                .where(eq(users.uid, patientUser.uid));
+
+            // Sync all standalone patient records & data to this practitioner
+            await syncPatientRecordsToPractitioner(patientUser, practitionerUser.uid);
+
+            // Sync any unassigned appointments for this patient
+            await db.update(appointments)
+                .set({
+                    practitionerUid: practitionerUser.uid,
+                    practitionerName: practitionerUser.displayName || 'Practitioner',
+                    updatedAt: new Date(),
+                })
+                .where(
+                    and(
+                        eq(appointments.patientUid, patientUser.uid),
+                        eq(appointments.practitionerUid, 'unassigned')
+                    )
+                );
+
+            // Reject any other pending requests for this patient automatically
+            await db.update(linkRequests)
+                .set({ status: 'rejected', updatedAt: new Date() })
+                .where(
+                    and(
+                        eq(linkRequests.patientUid, patientUser.uid),
+                        eq(linkRequests.status, 'pending')
+                    )
+                );
+
+            // Mark related notification as read & notify requester
+            await db.update(notifications)
+                .set({ isRead: true })
+                .where(eq(notifications.relatedId, linkReq.id));
+
+            const responder = responderUid === practitionerUser.uid ? practitionerUser : patientUser;
+            const responderCode =
+                responder.role === 'practitioner' ? responder.practitionerCode : responder.patientCode;
+
+            await db.insert(notifications).values({
+                id: `NOTIF-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+                userUid: linkReq.fromUid,
+                type: 'link_approved',
+                title: 'Link Request Approved',
+                body: `${responder.displayName || 'User'} (${responderCode || ''}) accepted your connection request. Clinical data is now synced!`,
+                relatedId: linkReq.id,
+                actorUid: responder.uid,
+                actorName: responder.displayName || responder.email,
+                actorCode: responderCode || null,
+                metadata: { requestId: linkReq.id, action: 'approved' },
+                isRead: false,
+            });
+
+            return res.json({ success: true, status: 'approved' });
+        } else {
+            await db.update(linkRequests)
+                .set({ status: 'rejected', updatedAt: new Date() })
+                .where(eq(linkRequests.id, linkReq.id));
+
+            await db.update(notifications)
+                .set({ isRead: true })
+                .where(eq(notifications.relatedId, linkReq.id));
+
+            const responder = responderUid === practitionerUser.uid ? practitionerUser : patientUser;
+            await db.insert(notifications).values({
+                id: `NOTIF-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+                userUid: linkReq.fromUid,
+                type: 'link_rejected',
+                title: 'Link Request Declined',
+                body: `${responder.displayName || 'User'} declined the connection request.`,
+                relatedId: linkReq.id,
+                actorUid: responder.uid,
+                actorName: responder.displayName || responder.email,
+                metadata: { requestId: linkReq.id, action: 'rejected' },
+                isRead: false,
+            });
+
+            return res.json({ success: true, status: 'rejected' });
+        }
+    } catch (error) {
+        console.error('Error responding to link request:', error);
+        res.status(500).json({ error: 'Failed to respond to link request', message: String(error) });
+    }
+});
+
+// Get Notifications for a user
+app.get('/api/notifications/:uid', async (req, res) => {
+    try {
+        const { uid } = req.params;
+        const rows = await db
+            .select()
+            .from(notifications)
+            .where(eq(notifications.userUid, String(uid)))
+            .orderBy(desc(notifications.createdAt));
+
+        // Enrich link_request notifications with current request status
+        const allReqs = await db.select().from(linkRequests);
+        const enriched = rows.map((n) => {
+            if (n.type === 'link_request' && n.relatedId) {
+                const reqRow = allReqs.find((r) => r.id === n.relatedId);
+                return { ...n, requestStatus: reqRow?.status || 'pending' };
+            }
+            return n;
+        });
+
+        const unreadCount = enriched.filter((n) => !n.isRead).length;
+        res.json({ notifications: enriched, unreadCount });
+    } catch (error) {
+        console.error('Error fetching notifications:', error);
+        res.status(500).json({ error: 'Failed to fetch notifications', message: String(error) });
+    }
+});
+
+app.post('/api/notifications/:id/read', async (req, res) => {
+    try {
+        const { id } = req.params;
+        await db.update(notifications).set({ isRead: true }).where(eq(notifications.id, id));
+        res.json({ success: true });
+    } catch (error) {
+        res.status(500).json({ error: 'Failed to mark notification read' });
+    }
+});
+
+app.post('/api/notifications/read-all', async (req, res) => {
+    try {
+        const { uid } = req.body;
+        if (!uid) return res.status(400).json({ error: 'uid is required' });
+        await db.update(notifications).set({ isRead: true }).where(eq(notifications.userUid, String(uid)));
+        res.json({ success: true });
+    } catch (error) {
+        res.status(500).json({ error: 'Failed to mark all notifications read' });
+    }
+});
+
+// --- SYNCED APPOINTMENTS / UPCOMING CHECKUPS ---
+
+app.get('/api/appointments', async (req, res) => {
+    try {
+        const { uid, role } = req.query;
+        if (!uid) return res.status(400).json({ error: 'uid is required' });
+
+        const rows = role === 'patient'
+            ? await db.select().from(appointments).where(eq(appointments.patientUid, String(uid))).orderBy(desc(appointments.updatedAt))
+            : await db.select().from(appointments).where(eq(appointments.practitionerUid, String(uid))).orderBy(desc(appointments.updatedAt));
+
+        res.json(rows);
+    } catch (error) {
+        console.error('Error fetching appointments:', error);
+        res.status(500).json({ error: 'Failed to fetch appointments', message: String(error) });
+    }
+});
+
+// Create / Initiate an appointment (by patient or practitioner)
+app.post('/api/appointments', async (req, res) => {
+    try {
+        const { patientUid, practitionerUid, proposedBy, scheduledDate, scheduledTime, type, notes } = req.body;
+        if (!scheduledDate || !scheduledTime || !proposedBy) {
+            return res.status(400).json({ error: 'scheduledDate, scheduledTime, and proposedBy are required' });
+        }
+
+        let resolvedPatientUid = patientUid ? String(patientUid) : '';
+        let resolvedPractitionerUid = practitionerUid ? String(practitionerUid) : '';
+
+        // Resolve patient user
+        let patientUser: typeof users.$inferSelect | undefined;
+        if (resolvedPatientUid) {
+            const found = await db.select().from(users).where(eq(users.uid, resolvedPatientUid));
+            patientUser = found[0];
+        }
+        // If practitioner passed a patients.id (e.g. PAT-...) instead of user.uid, resolve user
+        if (!patientUser && resolvedPatientUid) {
+            const [pRec] = await db.select().from(patients).where(eq(patients.id, resolvedPatientUid));
+            if (pRec?.patientUid) {
+                const found = await db.select().from(users).where(eq(users.uid, pRec.patientUid));
+                patientUser = found[0];
+                if (patientUser) resolvedPatientUid = patientUser.uid;
+            }
+        }
+
+        if (!resolvedPractitionerUid && patientUser?.matchedPractitionerUid) {
+            resolvedPractitionerUid = patientUser.matchedPractitionerUid;
+        }
+        if (!resolvedPractitionerUid) {
+            resolvedPractitionerUid = 'unassigned';
+        }
+
+        let practitionerUser: typeof users.$inferSelect | undefined;
+        if (resolvedPractitionerUid !== 'unassigned') {
+            const found = await db.select().from(users).where(eq(users.uid, resolvedPractitionerUid));
+            practitionerUser = found[0];
+        }
+
+        // Practitioner-initiated meeting is fixed/approved immediately; patient-initiated awaits practitioner approval
+        const initialStatus = proposedBy === 'practitioner' ? 'approved' : 'pending_practitioner';
+
+        const apptId = `APPT-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+        const [created] = await db
+            .insert(appointments)
+            .values({
+                id: apptId,
+                patientUid: resolvedPatientUid,
+                practitionerUid: resolvedPractitionerUid,
+                patientName: patientUser?.displayName || 'Patient',
+                practitionerName: practitionerUser?.displayName || 'Practitioner',
+                proposedBy,
+                scheduledDate,
+                scheduledTime,
+                type: type || 'Follow-up Checkup',
+                notes: notes || null,
+                status: initialStatus,
+            })
+            .returning();
+
+        // Notify the other party if both are known
+        if (proposedBy === 'patient' && resolvedPractitionerUid !== 'unassigned') {
+            await db.insert(notifications).values({
+                id: `NOTIF-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+                userUid: resolvedPractitionerUid,
+                type: 'meeting_proposed',
+                title: 'New Checkup Request from Patient',
+                body: `${patientUser?.displayName || 'Patient'} requested a checkup on ${scheduledDate} at ${scheduledTime}.`,
+                relatedId: apptId,
+                actorUid: resolvedPatientUid,
+                actorName: patientUser?.displayName || 'Patient',
+                actorCode: patientUser?.patientCode || null,
+                metadata: { appointmentId: apptId, scheduledDate, scheduledTime },
+                isRead: false,
+            });
+        } else if (proposedBy === 'practitioner' && resolvedPatientUid) {
+            await db.insert(notifications).values({
+                id: `NOTIF-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+                userUid: resolvedPatientUid,
+                type: 'meeting_approved',
+                title: 'Checkup Scheduled by Practitioner',
+                body: `${practitionerUser?.displayName || 'Your practitioner'} scheduled a checkup for ${scheduledDate} at ${scheduledTime}.`,
+                relatedId: apptId,
+                actorUid: resolvedPractitionerUid,
+                actorName: practitionerUser?.displayName || 'Practitioner',
+                actorCode: practitionerUser?.practitionerCode || null,
+                metadata: { appointmentId: apptId, scheduledDate, scheduledTime },
+                isRead: false,
+            });
+        }
+
+        res.json(created);
+    } catch (error) {
+        console.error('Error creating appointment:', error);
+        res.status(500).json({ error: 'Failed to create appointment', message: String(error) });
+    }
+});
+
+// Approve, Counter-propose (reschedule), or Cancel an appointment
+app.put('/api/appointments/:id', async (req, res) => {
+    try {
+        const { id } = req.params;
+        const { action, actorUid, actorRole, scheduledDate, scheduledTime, notes } = req.body;
+
+        const [existing] = await db.select().from(appointments).where(eq(appointments.id, id));
+        if (!existing) {
+            return res.status(404).json({ error: 'Appointment not found' });
+        }
+
+        let nextStatus = existing.status;
+        let nextDate = scheduledDate || existing.scheduledDate;
+        let nextTime = scheduledTime || existing.scheduledTime;
+        let nextProposedBy = existing.proposedBy;
+
+        if (action === 'approve') {
+            nextStatus = 'approved';
+        } else if (action === 'counter') {
+            if (!scheduledDate || !scheduledTime) {
+                return res.status(400).json({ error: 'scheduledDate and scheduledTime are required for counter-proposal' });
+            }
+            nextProposedBy = actorRole === 'patient' ? 'patient' : 'practitioner';
+            nextStatus = nextProposedBy === 'practitioner' ? 'pending_patient' : 'pending_practitioner';
+        } else if (action === 'cancel') {
+            nextStatus = 'cancelled';
+        } else if (action === 'complete') {
+            nextStatus = 'completed';
+        }
+
+        const [updated] = await db
+            .update(appointments)
+            .set({
+                status: nextStatus,
+                scheduledDate: nextDate,
+                scheduledTime: nextTime,
+                proposedBy: nextProposedBy,
+                notes: notes !== undefined ? notes : existing.notes,
+                updatedAt: new Date(),
+            })
+            .where(eq(appointments.id, id))
+            .returning();
+
+        // Notify the other party
+        const recipientUid = actorUid === existing.practitionerUid ? existing.patientUid : existing.practitionerUid;
+        if (recipientUid && recipientUid !== 'unassigned') {
+            const title =
+                action === 'approve'
+                    ? 'Checkup Confirmed'
+                    : action === 'counter'
+                    ? 'New Checkup Time Proposed'
+                    : action === 'cancel'
+                    ? 'Checkup Cancelled'
+                    : 'Checkup Updated';
+            const body =
+                action === 'approve'
+                    ? `Checkup on ${nextDate} at ${nextTime} has been confirmed.`
+                    : action === 'counter'
+                    ? `New proposed checkup time: ${nextDate} at ${nextTime}.`
+                    : `Checkup on ${nextDate} at ${nextTime} was updated (${nextStatus}).`;
+
+            await db.insert(notifications).values({
+                id: `NOTIF-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+                userUid: recipientUid,
+                type: action === 'approve' ? 'meeting_approved' : action === 'counter' ? 'meeting_counter' : 'meeting_cancelled',
+                title,
+                body,
+                relatedId: existing.id,
+                actorUid: actorUid || null,
+                metadata: { appointmentId: existing.id, scheduledDate: nextDate, scheduledTime: nextTime, status: nextStatus },
+                isRead: false,
+            });
+        }
+
+        res.json(updated);
+    } catch (error) {
+        console.error('Error updating appointment:', error);
+        res.status(500).json({ error: 'Failed to update appointment', message: String(error) });
+    }
+});
+
+app.listen(PORT, '0.0.0.0', async () => {
+    await ensureDatabaseSchema();
     console.log(`Server running on http://0.0.0.0:${PORT}`);
 });
 

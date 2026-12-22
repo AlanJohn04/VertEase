@@ -185,29 +185,36 @@ const PatientDetail = () => {
       <View style={[styles.mlCard, mlResult?.isCentralRedFlagTriggered && { backgroundColor: '#7F1D1D' }]}>
         <View style={styles.mlHeaderRow}>
           <Text style={styles.mlBadgeOverline}>CLINICAL DECISION SUPPORT • ONNX ML</Text>
-          {mlResult && (
+          {mlResult && !mlResult.hasInsufficientData && (
             <View style={[styles.confidencePill, mlResult.isCentralRedFlagTriggered && { backgroundColor: '#DC2626' }]}>
               <Text style={styles.confidenceText}>{mlResult.confidencePercent}% Model Confidence</Text>
             </View>
           )}
+          {mlResult?.hasInsufficientData && (
+            <View style={[styles.confidencePill, { backgroundColor: '#FEF3C7' }]}>
+              <Text style={[styles.confidenceText, { color: '#92400E' }]}>No Intake Data</Text>
+            </View>
+          )}
         </View>
 
-        <Text style={styles.mlDiagnosisTitle}>
-          {mlResult?.finalDiagnosis || patient.classification?.summaryTitle || "ML Analysis Pending"}
-        </Text>
+            <Text style={styles.mlDiagnosisTitle}>
+              {mlResult?.finalDiagnosis || patient.classification?.summaryTitle || "ML Analysis Pending"}
+            </Text>
 
-        <Text style={styles.mlDescriptionText}>
-          {mlResult?.isCentralRedFlagTriggered
-            ? mlResult.task1.description
-            : (mlResult?.task2?.description || mlResult?.task1?.description || "Based on patient's inputted clinical features.")}
-        </Text>
+            <Text style={styles.mlDescriptionText}>
+              {mlResult?.hasInsufficientData
+                ? mlResult.task1.description
+                : mlResult?.isCentralRedFlagTriggered
+                ? mlResult.task1.description
+                : (mlResult?.task2?.description || mlResult?.task1?.description || "Based on patient's inputted clinical features.")}
+            </Text>
 
-        {mlResult && (
-          <View style={styles.mlFeatureRow}>
-            <Text style={styles.mlTag}>Category: {mlResult.primaryCategory}</Text>
-            {mlResult.task2 && <Text style={styles.mlTag}>Top Pattern: {mlResult.task2.label}</Text>}
-          </View>
-        )}
+            {mlResult && !mlResult.hasInsufficientData && (
+              <View style={styles.mlFeatureRow}>
+                <Text style={styles.mlTag}>Category: {mlResult.primaryCategory}</Text>
+                {mlResult.task2 && <Text style={styles.mlTag}>Top Pattern: {mlResult.task2.label}</Text>}
+              </View>
+            )}
 
         {mlResult?.topDiagnoses && mlResult.topDiagnoses.length > 1 && (
           <View style={{ marginTop: 12, paddingTop: 10, borderTopWidth: 1, borderTopColor: 'rgba(255,255,255,0.18)' }}>
