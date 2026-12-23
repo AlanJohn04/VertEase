@@ -684,34 +684,57 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({
     }
   };
 
-  // Update user profile function
+  // Update user profile function (works with both Firebase Auth and Neon DB auth)
   const updateUserProfile = async (displayName?: string, photoURL?: string): Promise<void> => {
+    const currentUid = user?.uid;
+    if (!currentUid) {
+      throw new Error("No authenticated user found.");
+    }
+
+    try {
+      const updateData: { displayName?: string; photoURL?: string } = {};
+      if (displayName !== undefined && displayName.trim()) {
+        updateData.displayName = displayName.trim();
+      }
+      if (photoURL !== undefined) {
+        updateData.photoURL = photoURL;
+      }
+
       const auth = getAuthInstance();
-      if (!auth.currentUser) return;
-
-      try {
-        const updateData: any = {};
-        if (displayName) updateData.displayName = displayName;
-
-        if (photoURL) {
-          updateData.photoURL = photoURL;
+      if (auth?.currentUser) {
+        try {
+          await updateProfile(auth.currentUser, updateData);
+        } catch (fbErr) {
+          console.warn("Firebase updateProfile notice:", fbErr);
         }
+      }
 
-        await updateProfile(auth.currentUser, updateData);
+      // Always persist to Neon PostgreSQL
+      const res = await fetch(`${API_BASE_URL}/users`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          uid: currentUid,
+          email: user?.email,
+          displayName: updateData.displayName ?? user?.displayName,
+          photoURL: updateData.photoURL !== undefined ? updateData.photoURL : user?.photoURL,
+          role: user?.role,
+        }),
+      });
 
-        // Update Backend
-        await fetch(`${API_BASE_URL}/users`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            uid: auth.currentUser.uid,
-            email: auth.currentUser.email,
-            ...updateData,
-            role: user?.role 
-          })
-        });
+      if (!res.ok) {
+        throw new Error("Failed to save profile changes to database.");
+      }
 
-        setUser(prev => prev ? { ...prev, ...updateData } : null);
+      const dbUser = await res.json();
+      const merged: User = {
+        ...user,
+        ...updateData,
+        ...dbUser,
+      } as User;
+
+      setUser(merged);
+      await persistSession(merged);
     } catch (error) {
       console.error("Error updating user profile:", error);
       throw error;

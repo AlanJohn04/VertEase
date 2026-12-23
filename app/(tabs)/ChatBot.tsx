@@ -78,7 +78,11 @@ export default function ChatBot() {
     setInput("");
     setIsLoading(true);
     try {
-      const response = await sendChatMessage(messageText);
+      const conversationHistory = newMessages
+        .filter((m) => m.id !== "welcome")
+        .slice(0, -1)
+        .map((m) => ({ text: m.text, isUser: m.isUser }));
+      const response = await sendChatMessage(messageText, conversationHistory);
       const botMessage: Message = { id: `${Date.now()}-bot`, text: response || "I don't have a response for that.", isUser: false, timestamp: new Date().toISOString() };
       const finalMessages = [...newMessages, botMessage];
       setMessages(finalMessages);

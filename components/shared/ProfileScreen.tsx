@@ -93,9 +93,18 @@ const ProfileScreen: React.FC = () => {
           const uri = result.assets[0].uri;
           const downloadURL = await uploadImageToFirebase(uri, user.uid);
           await updateUserProfile(undefined, downloadURL);
-          Alert.alert("Success", "Profile picture updated!");
-        } catch (error) {
-          Alert.alert("Error", "Failed to update profile picture.");
+          if (Platform.OS === "web") {
+            window.alert("Profile picture updated!");
+          } else {
+            Alert.alert("Success", "Profile picture updated!");
+          }
+        } catch (error: any) {
+          const msg = error?.message || "Failed to update profile picture.";
+          if (Platform.OS === "web") {
+            window.alert(msg);
+          } else {
+            Alert.alert("Error", msg);
+          }
         } finally {
           setIsLoading(false);
         }
