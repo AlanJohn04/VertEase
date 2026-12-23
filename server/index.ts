@@ -443,21 +443,67 @@ app.post('/api/patients/check-existing', async (req, res) => {
     }
 });
 
-// Create Patient
+// Create Patient (with smart deduplication so matching patient records merge instead of duplicating)
 app.post('/api/patients', async (req, res) => {
     try {
         const data = req.body;
         console.log(`[${new Date().toISOString()}] Creating/Updating patient:`, data.id);
 
-        const { id, practitionerId, name, age, sex, cause, ...rest } = data;
+        const { id, practitionerId, patientUid, name, age, sex, cause, ...rest } = data;
         const medicalData = rest;
 
+        const normName = String(name || '').trim().toLowerCase();
+        const normEmail = String(rest?.email || '').trim().toLowerCase();
+        const normAge = age !== undefined && age !== null ? String(age).trim() : '';
+        const normSex = String(sex || '').trim().toLowerCase();
+
+        // Check if a matching patient record already exists (by id, patientUid, or name+email+age+sex)
+        const allPatients = await db.select().from(patients);
+        const existingMatch =
+            (id ? allPatients.find((p) => p.id === id) : undefined) ||
+            (patientUid ? allPatients.find((p) => p.patientUid === patientUid) : undefined) ||
+            (normName && normEmail && normAge && normSex
+                ? allPatients.find((p) => {
+                      const pName = String(p.name || '').trim().toLowerCase();
+                      const pEmail = String((p.medicalData as any)?.email || '').trim().toLowerCase();
+                      const pAge = String(p.age || '').trim();
+                      const pSex = String(p.sex || '').trim().toLowerCase();
+                      return pName === normName && pEmail === normEmail && pAge === normAge && pSex === normSex;
+                  })
+                : undefined);
+
+        if (existingMatch) {
+            const existingMedical = (existingMatch.medicalData as Record<string, any>) || {};
+            const mergedMedical = { ...existingMedical, ...medicalData };
+            const resolvedPractitionerId =
+                practitionerId && practitionerId !== 'unknown' && practitionerId !== 'unassigned'
+                    ? practitionerId
+                    : existingMatch.practitionerId || 'unassigned';
+
+            const [updated] = await db.update(patients)
+                .set({
+                    practitionerId: resolvedPractitionerId,
+                    patientUid: patientUid || existingMatch.patientUid || null,
+                    name: name || existingMatch.name,
+                    age: age ? String(age) : existingMatch.age,
+                    sex: sex && sex !== 'Not Specified' ? sex : existingMatch.sex,
+                    cause: cause || existingMatch.cause,
+                    medicalData: mergedMedical,
+                    updatedAt: new Date(),
+                })
+                .where(eq(patients.id, existingMatch.id))
+                .returning();
+
+            return res.json(updated);
+        }
+
         const finalId = id || `PT${Math.floor(Date.now() / 1000)}`;
-        const finalPractitionerId = practitionerId || 'unknown';
+        const finalPractitionerId = practitionerId || 'unassigned';
 
         const [newPatient] = await db.insert(patients).values({
             id: finalId,
             practitionerId: finalPractitionerId,
+            patientUid: patientUid || null,
             name: name || 'Unnamed Patient',
             age: age ? String(age) : null,
             sex: sex || 'Not Specified',
@@ -532,18 +578,60 @@ app.delete('/api/patients/:id', async (req, res) => {
     }
 });
 
-// List Patients (by Practitioner)
+// List Patients (by Practitioner, deduplicated so duplicate records don't inflate count)
 app.get('/api/patients', async (req, res) => {
     try {
         const { practitionerId } = req.query;
         const allPatients = await db.select().from(patients);
 
-        if (practitionerId) {
-            const list = allPatients.filter(p => p.practitionerId === String(practitionerId));
-            return res.json(list);
+        const filtered = practitionerId
+            ? allPatients.filter(p => p.practitionerId === String(practitionerId))
+            : allPatients;
+
+        // Deduplicate by (patientUid) or (normalized name + email) or (normalized name + age + sex),
+        // keeping the richest/latest record so counts stay accurate.
+        const scoreRecord = (p: typeof patients.$inferSelect) => {
+            const med = (p.medicalData as Record<string, any>) || {};
+            let score = 0;
+            if (p.cause && p.cause.trim()) score += 10;
+            if (med.onset) score += 3;
+            if (Array.isArray(med.symptoms) && med.symptoms.length > 0) score += 3;
+            if (med.classification) score += 5;
+            if (p.patientUid) score += 2;
+            return score;
+        };
+
+        const dedupMap = new Map<string, typeof patients.$inferSelect>();
+        for (const p of filtered) {
+            const med = (p.medicalData as Record<string, any>) || {};
+            const normName = String(p.name || '').trim().toLowerCase();
+            const normEmail = String(med.email || '').trim().toLowerCase();
+            const normAge = String(p.age || '').trim();
+            const normSex = String(p.sex || '').trim().toLowerCase();
+
+            const dedupKey = p.patientUid
+                ? `uid:${p.patientUid}`
+                : normEmail
+                ? `email:${normEmail}|${normName}`
+                : normName && normAge && normSex && normSex !== 'not specified'
+                ? `demo:${normName}|${normAge}|${normSex}`
+                : `id:${p.id}`;
+
+            const existing = dedupMap.get(dedupKey);
+            if (!existing) {
+                dedupMap.set(dedupKey, p);
+            } else {
+                const existingScore = scoreRecord(existing);
+                const currScore = scoreRecord(p);
+                const existingTime = existing.updatedAt ? new Date(existing.updatedAt).getTime() : 0;
+                const currTime = p.updatedAt ? new Date(p.updatedAt).getTime() : 0;
+                if (currScore > existingScore || (currScore === existingScore && currTime > existingTime)) {
+                    dedupMap.set(dedupKey, p);
+                }
+            }
         }
 
-        res.json(allPatients);
+        res.json(Array.from(dedupMap.values()));
     } catch (error) {
         console.error('Error fetching patients:', error);
         res.status(500).json({ error: 'Failed to fetch patients', message: String(error) });

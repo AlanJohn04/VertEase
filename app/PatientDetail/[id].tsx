@@ -177,8 +177,25 @@ const PatientDetail = () => {
   return (
     <ScrollView style={styles.container}>
       <View style={styles.header}>
-        <Text style={styles.patientName}>{patient.name || "Patient"}</Text>
-        <Text style={styles.patientId}>ID: {patient.id}</Text>
+        <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+          <View style={{ flex: 1 }}>
+            <Text style={styles.patientName}>{patient.name || "Patient"}</Text>
+            <Text style={styles.patientId}>ID: {patient.id}</Text>
+          </View>
+          <TouchableOpacity
+            style={{
+              backgroundColor: 'rgba(255,255,255,0.22)',
+              paddingHorizontal: 14,
+              paddingVertical: 8,
+              borderRadius: 999,
+            }}
+            onPress={() =>
+              router.push(`/AddPatient?isEditing=true&patientId=${encodeURIComponent(String(patient.id))}`)
+            }
+          >
+            <Text style={{ color: '#FFFFFF', fontWeight: '700', fontSize: 13 }}>Update Details</Text>
+          </TouchableOpacity>
+        </View>
       </View>
 
       {/* ML Model Decision Support Card */}
