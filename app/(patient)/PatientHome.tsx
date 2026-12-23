@@ -19,7 +19,9 @@ export default function PatientHome() {
   const [mlResult, setMlResult] = useState<MLPredictionResult | null>(null);
   const [loading, setLoading] = useState(true);
   const [pracSearch, setPracSearch] = useState("");
-  const [pracLookup, setPracLookup] = useState<any | null>(null);
+  const [pracResults, setPracResults] = useState<
+    { uid: string; displayName: string; id: string; role: string }[]
+  >([]);
   const [pracLookupErr, setPracLookupErr] = useState("");
   const [sendingReq, setSendingReq] = useState(false);
   const [unreadCount, setUnreadCount] = useState(0);
@@ -63,20 +65,25 @@ export default function PatientHome() {
   const handleSearchPractitioner = async () => {
     const q = pracSearch.trim();
     if (!q) {
-      setPracLookup(null);
+      setPracResults([]);
       setPracLookupErr("");
       return;
     }
-    setPracLookup(null);
+    setPracResults([]);
     setPracLookupErr("");
     try {
       const res = await fetch(
-        `${API_BASE_URL}/directory/lookup?code=${encodeURIComponent(q)}&role=practitioner`
+        `${API_BASE_URL}/directory/search?q=${encodeURIComponent(q)}&role=practitioner`
       );
       if (res.ok) {
-        setPracLookup(await res.json());
+        const list = await res.json();
+        if (Array.isArray(list) && list.length > 0) {
+          setPracResults(list);
+        } else {
+          setPracLookupErr(`No practitioner found matching "${q}".`);
+        }
       } else {
-        setPracLookupErr(`No practitioner found with ID "${q}".`);
+        setPracLookupErr(`No practitioner found matching "${q}".`);
       }
     } catch (err) {
       setPracLookupErr("Failed to search practitioner.");
@@ -108,7 +115,7 @@ export default function PatientHome() {
             "Request sent to practitioner! You will be notified once approved."
           );
         }
-        setPracLookup(null);
+        setPracResults([]);
         setPracSearch("");
       }
     } catch (err) {
@@ -277,18 +284,18 @@ export default function PatientHome() {
           <View style={styles.linkSearchCard}>
             <Text style={styles.linkSearchTitle}>Connect with a Practitioner</Text>
             <Text style={styles.linkSearchSub}>
-              Enter your practitioner's unique ID (e.g. PRAC-123456) to sync your clinical records.
+              Search by practitioner name or ID (e.g. PRAC-123456) to connect.
             </Text>
             <View style={styles.pracSearchRow}>
               <TextInput
                 style={styles.pracSearchInput}
-                placeholder="Enter Practitioner ID..."
+                placeholder="Search name or Practitioner ID..."
                 placeholderTextColor={Colors.textMuted}
                 value={pracSearch}
                 onChangeText={(txt) => {
                   setPracSearch(txt);
                   if (!txt.trim()) {
-                    setPracLookup(null);
+                    setPracResults([]);
                     setPracLookupErr("");
                   }
                 }}
@@ -299,20 +306,17 @@ export default function PatientHome() {
               </TouchableOpacity>
             </View>
             {pracLookupErr ? <Text style={styles.lookupErr}>{pracLookupErr}</Text> : null}
-            {pracLookup && (
-              <View style={styles.pracPreview}>
+            {pracResults.map((item) => (
+              <View key={item.uid} style={styles.pracPreview}>
                 <View style={{ flex: 1 }}>
-                  <Text style={styles.pracPreviewName}>{pracLookup.displayName}</Text>
+                  <Text style={styles.pracPreviewName}>{item.displayName}</Text>
                   <Text style={styles.pracPreviewSub}>
-                    ID: {pracLookup.practitionerCode || pracLookup.uid}
-                    {pracLookup.specialty ? ` • ${pracLookup.specialty}` : ""}
+                    ID: {item.id} • {item.role === "practitioner" ? "Practitioner" : "Patient"}
                   </Text>
                 </View>
                 <TouchableOpacity
                   style={styles.pracReqBtn}
-                  onPress={() =>
-                    handleRequestPractitioner(pracLookup.practitionerCode || pracLookup.uid)
-                  }
+                  onPress={() => handleRequestPractitioner(item.id)}
                   disabled={sendingReq}
                 >
                   <Text style={styles.pracReqBtnText}>
@@ -320,7 +324,7 @@ export default function PatientHome() {
                   </Text>
                 </TouchableOpacity>
               </View>
-            )}
+            ))}
           </View>
         )}
 

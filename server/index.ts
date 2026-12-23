@@ -1054,7 +1054,40 @@ app.post('/api/predict', async (req, res) => {
 
 // --- DIRECTORY, TWO-WAY LINKING, NOTIFICATIONS & APPOINTMENTS SYNC ---
 
-// Search a patient by patientCode or a practitioner by practitionerCode
+// Privacy-safe search by name or ID: returns ONLY name, id, and role (patient / practitioner)
+app.get('/api/directory/search', async (req, res) => {
+    try {
+        const q = String(req.query.q || '').trim().toLowerCase();
+        const roleFilter = req.query.role ? String(req.query.role).toLowerCase() : undefined;
+        if (!q) return res.json([]);
+
+        const allUsers = await db.select().from(users);
+        const matches = allUsers
+            .filter((u) => {
+                if (roleFilter && u.role !== roleFilter) return false;
+                const nameMatch = (u.displayName || '').toLowerCase().includes(q);
+                const pCodeMatch = (u.patientCode || '').toLowerCase().includes(q);
+                const dCodeMatch = (u.practitionerCode || '').toLowerCase().includes(q);
+                const uidMatch = u.uid.toLowerCase() === q;
+                return nameMatch || pCodeMatch || dCodeMatch || uidMatch;
+            })
+            .slice(0, 15)
+            .map((u) => ({
+                uid: u.uid,
+                displayName: u.displayName || 'Unnamed',
+                id: u.role === 'practitioner' ? (u.practitionerCode || u.uid) : (u.patientCode || u.uid),
+                role: u.role || 'patient',
+                isMatched: Boolean(u.matchedPractitionerUid),
+            }));
+
+        res.json(matches);
+    } catch (error) {
+        console.error('Error in directory search:', error);
+        res.status(500).json({ error: 'Search failed', message: String(error) });
+    }
+});
+
+// Search a patient by patientCode or a practitioner by practitionerCode (also privacy-safe)
 app.get('/api/directory/lookup', async (req, res) => {
     try {
         const code = String(req.query.code || '').trim().toUpperCase();

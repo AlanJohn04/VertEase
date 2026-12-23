@@ -132,7 +132,9 @@ const HomePage: React.FC = () => {
   const [unreadCount, setUnreadCount] = useState(0);
   const [showNotifsModal, setShowNotifsModal] = useState(false);
   const [showApptsModal, setShowApptsModal] = useState(false);
-  const [lookupResult, setLookupResult] = useState<any | null>(null);
+  const [lookupResults, setLookupResults] = useState<
+    { uid: string; displayName: string; id: string; role: string; isMatched?: boolean }[]
+  >([]);
   const [lookupError, setLookupError] = useState("");
   const [sendingRequest, setSendingRequest] = useState(false);
   const [lastUpdateCheck, setLastUpdateCheck] = useState<string>("");
@@ -227,7 +229,7 @@ const HomePage: React.FC = () => {
       const { status } = await ImagePicker.requestMediaLibraryPermissionsAsync();
       if (status !== "granted") { Alert.alert("Permission Required"); return; }
       let result = await ImagePicker.launchImageLibraryAsync({
-        mediaTypes: ImagePicker.MediaTypeOptions.Images, allowsEditing: true, aspect: [1, 1], quality: 0.7,
+        mediaTypes: ['images'], allowsEditing: true, aspect: [1, 1], quality: 0.7,
       });
       if (!result.canceled) {
         setIsLoading(true);
@@ -236,8 +238,13 @@ const HomePage: React.FC = () => {
           const downloadURL = await uploadImageToFirebase(uri, user.uid);
           await updateUserProfile(undefined, downloadURL);
           setProfileImage(downloadURL);
-          Alert.alert("Success", "Profile picture updated!");
-        } catch (e) { Alert.alert("Error", "Failed to update profile picture."); }
+          if (Platform.OS === "web") window.alert("Profile picture updated!");
+          else Alert.alert("Success", "Profile picture updated!");
+        } catch (e: any) {
+          const msg = e?.message || "Failed to update profile picture.";
+          if (Platform.OS === "web") window.alert(msg);
+          else Alert.alert("Error", msg);
+        }
         finally { setIsLoading(false); }
       }
     } catch (e) { console.error(e); }
@@ -252,17 +259,15 @@ const HomePage: React.FC = () => {
   const handleSearch = async () => {
     const query = search.trim();
     if (!query) {
-      setLookupResult(null);
+      setLookupResults([]);
       setLookupError("");
       return;
     }
     setLookupError("");
-    setLookupResult(null);
+    setLookupResults([]);
 
     const linkedMatch = patients.find(
-      (p) =>
-        p.id.toLowerCase() === query.toLowerCase() ||
-        p.id.toLowerCase().includes(query.toLowerCase())
+      (p) => p.id.toLowerCase() === query.toLowerCase()
     );
     if (linkedMatch) {
       router.push(`/PatientDetail/${linkedMatch.id}`);
@@ -271,16 +276,23 @@ const HomePage: React.FC = () => {
 
     try {
       const res = await fetch(
-        `${API_BASE_URL}/directory/lookup?code=${encodeURIComponent(query)}&role=patient`
+        `${API_BASE_URL}/directory/search?q=${encodeURIComponent(query)}`
       );
       if (res.ok) {
         const data = await res.json();
-        setLookupResult(data);
+        const filtered = Array.isArray(data)
+          ? data.filter((item) => item.uid !== user?.uid)
+          : [];
+        if (filtered.length > 0) {
+          setLookupResults(filtered);
+        } else {
+          setLookupError(`No user found matching "${query}".`);
+        }
       } else {
-        setLookupError(`No patient account found with ID "${query}".`);
+        setLookupError(`No user found matching "${query}".`);
       }
     } catch (error) {
-      setLookupError("Failed to search for patient.");
+      setLookupError("Failed to search. Check backend connection.");
     }
   };
 
@@ -309,7 +321,7 @@ const HomePage: React.FC = () => {
             "Link request sent! Once the patient approves, their records will sync to your dashboard."
           );
         }
-        setLookupResult(null);
+        setLookupResults([]);
         setSearch("");
       }
     } catch (err) {
@@ -406,13 +418,13 @@ const HomePage: React.FC = () => {
               <Ionicons name="search" size={18} color={Colors.textMuted} />
               <TextInput
                 style={styles.searchInput}
-                placeholder="Search patient by ID (e.g. PAT-123456)..."
+                placeholder="Search by name or ID..."
                 placeholderTextColor={Colors.textMuted}
                 value={search}
                 onChangeText={(txt) => {
                   setSearch(txt);
                   if (!txt.trim()) {
-                    setLookupResult(null);
+                    setLookupResults([]);
                     setLookupError("");
                   }
                 }}
@@ -430,28 +442,18 @@ const HomePage: React.FC = () => {
               <Text style={styles.lookupErrorText}>{lookupError}</Text>
             ) : null}
 
-            {lookupResult && (
-              <View style={styles.lookupCard}>
+            {lookupResults.map((item) => (
+              <View key={item.uid} style={styles.lookupCard}>
                 <View style={{ flex: 1 }}>
-                  <Text style={styles.lookupTitle}>{lookupResult.displayName}</Text>
+                  <Text style={styles.lookupTitle}>{item.displayName}</Text>
                   <Text style={styles.lookupSub}>
-                    ID: {lookupResult.patientCode || lookupResult.uid} • Age: {lookupResult.age || "—"} • {lookupResult.sex || "—"}
+                    ID: {item.id} • {item.role === "practitioner" ? "Practitioner" : "Patient"}
                   </Text>
-                  {lookupResult.cause ? (
-                    <Text style={styles.lookupSub}>Condition: {lookupResult.cause}</Text>
-                  ) : null}
-                  {lookupResult.matchedPractitionerUid ? (
-                    <Text style={[styles.lookupSub, { color: Colors.danger, fontWeight: "600" }]}>
-                      Already matched with a practitioner
-                    </Text>
-                  ) : null}
                 </View>
-                {!lookupResult.matchedPractitionerUid && (
+                {item.role === "patient" && !item.isMatched && (
                   <TouchableOpacity
                     style={styles.requestBtn}
-                    onPress={() =>
-                      handleSendLinkRequest(lookupResult.patientCode || lookupResult.uid)
-                    }
+                    onPress={() => handleSendLinkRequest(item.id)}
                     disabled={sendingRequest}
                   >
                     <Text style={styles.requestBtnText}>
@@ -460,7 +462,7 @@ const HomePage: React.FC = () => {
                   </TouchableOpacity>
                 )}
               </View>
-            )}
+            ))}
           </>
         )}
       </View>

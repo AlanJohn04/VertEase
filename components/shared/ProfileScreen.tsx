@@ -82,7 +82,7 @@ const ProfileScreen: React.FC = () => {
         return;
       }
       const result = await ImagePicker.launchImageLibraryAsync({
-        mediaTypes: ImagePicker.MediaTypeOptions.Images,
+        mediaTypes: ['images'],
         allowsEditing: true,
         aspect: [1, 1],
         quality: 0.7,
@@ -178,7 +178,24 @@ const ProfileScreen: React.FC = () => {
       {/* Info Cards */}
       <View style={styles.content}>
         <View style={styles.infoCard}>
+          {/* Unique Role ID */}
           <View style={styles.infoRow}>
+            <View style={styles.infoIconBox}>
+              <Ionicons name="id-card-outline" size={18} color={Colors.primary} />
+            </View>
+            <View style={styles.infoTextWrap}>
+              <Text style={styles.infoLabel}>
+                {isPractitioner ? "Practitioner ID" : "Patient ID"}
+              </Text>
+              <Text style={[styles.infoValue, { color: Colors.primaryDark, fontWeight: "700" }]}>
+                {isPractitioner
+                  ? user.practitionerCode || user.uid
+                  : user.patientCode || user.uid}
+              </Text>
+            </View>
+          </View>
+
+          <View style={[styles.infoRow, { borderTopWidth: 1, borderTopColor: Colors.borderLight }]}>
             <View style={styles.infoIconBox}>
               <Ionicons name="mail-outline" size={18} color={Colors.primary} />
             </View>
@@ -187,6 +204,60 @@ const ProfileScreen: React.FC = () => {
               <Text style={styles.infoValue}>{user.email}</Text>
             </View>
           </View>
+
+          {user.phoneNumber ? (
+            <View style={[styles.infoRow, { borderTopWidth: 1, borderTopColor: Colors.borderLight }]}>
+              <View style={styles.infoIconBox}>
+                <Ionicons name="call-outline" size={18} color={Colors.primary} />
+              </View>
+              <View style={styles.infoTextWrap}>
+                <Text style={styles.infoLabel}>Phone</Text>
+                <Text style={styles.infoValue}>{user.phoneNumber}</Text>
+              </View>
+            </View>
+          ) : null}
+
+          {isPractitioner && user.specialty ? (
+            <View style={[styles.infoRow, { borderTopWidth: 1, borderTopColor: Colors.borderLight }]}>
+              <View style={styles.infoIconBox}>
+                <Ionicons name="medkit-outline" size={18} color={Colors.primary} />
+              </View>
+              <View style={styles.infoTextWrap}>
+                <Text style={styles.infoLabel}>Specialty</Text>
+                <Text style={styles.infoValue}>{user.specialty}</Text>
+              </View>
+            </View>
+          ) : null}
+
+          {isPatient && (user.age || user.sex) ? (
+            <View style={[styles.infoRow, { borderTopWidth: 1, borderTopColor: Colors.borderLight }]}>
+              <View style={styles.infoIconBox}>
+                <Ionicons name="person-outline" size={18} color={Colors.primary} />
+              </View>
+              <View style={styles.infoTextWrap}>
+                <Text style={styles.infoLabel}>Age / Sex</Text>
+                <Text style={styles.infoValue}>
+                  {user.age || "—"} / {user.sex || "—"}
+                </Text>
+              </View>
+            </View>
+          ) : null}
+
+          {isPatient && user.matchedPractitioner ? (
+            <View style={[styles.infoRow, { borderTopWidth: 1, borderTopColor: Colors.borderLight }]}>
+              <View style={styles.infoIconBox}>
+                <Ionicons name="checkmark-circle-outline" size={18} color={Colors.success} />
+              </View>
+              <View style={styles.infoTextWrap}>
+                <Text style={styles.infoLabel}>Assigned Practitioner</Text>
+                <Text style={styles.infoValue}>
+                  {user.matchedPractitioner.displayName || "Practitioner"} (
+                  {user.matchedPractitioner.practitionerCode || user.matchedPractitioner.uid})
+                </Text>
+              </View>
+            </View>
+          ) : null}
+
           {isPractitioner && (
             <View style={[styles.infoRow, { borderTopWidth: 1, borderTopColor: Colors.borderLight }]}>
               <View style={styles.infoIconBox}>
