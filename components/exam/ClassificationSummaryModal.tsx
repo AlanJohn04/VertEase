@@ -236,7 +236,7 @@ export const ClassificationSummaryModal: React.FC<ClassificationSummaryModalProp
 
           {/* Footer */}
           <View style={styles.footer}>
-            {/* {onVerifyWithCamera && !result.verificationStatus && (
+            {onVerifyWithCamera && !result.verificationStatus && (
               <TouchableOpacity
                 style={styles.verifyBtn}
                 onPress={onVerifyWithCamera}
@@ -245,7 +245,7 @@ export const ClassificationSummaryModal: React.FC<ClassificationSummaryModalProp
                 <Ionicons name="videocam" size={16} color="#FFFFFF" style={{ marginRight: 6 }} />
                 <Text style={styles.verifyBtnText}>Verify with Camera &amp; Exam</Text>
               </TouchableOpacity>
-            )} */}
+            )}
             <TouchableOpacity style={styles.closeBtn} onPress={onClose}>
               <Text style={styles.closeBtnText}>Done / Return</Text>
             </TouchableOpacity>
